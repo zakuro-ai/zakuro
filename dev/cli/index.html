@@ -1737,7 +1737,7 @@
 <tr>
 <td><code>ZAKURO_PRICE_PER_HOUR</code></td>
 <td><code>/info.pricing</code></td>
-<td>Advertised hourly price in yen, used by the broker's billing logic. Default <code>540</code> (¥540/h).</td>
+<td>Advertised hourly price in yen, used by the broker's billing logic. Unset, the worker prices itself from its hardware at market rates: ¥2.8 a CPU thread, ¥0.5 a GiB of memory, and per GPU by model (see <code>zakuro/worker/pricing.py</code>).</td>
 </tr>
 <tr>
 <td><code>ZAKURO_MIN_CHARGE</code></td>
@@ -1811,7 +1811,7 @@
 <a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">    </span><span class="nt">"storage_gb"</span><span class="p">:</span><span class="w"> </span><span class="mi">241</span>
 <a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="w">  </span><span class="p">},</span>
 <a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">  </span><span class="nt">"pricing"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="w">    </span><span class="nt">"price_per_hour"</span><span class="p">:</span><span class="w"> </span><span class="mf">540.0</span><span class="p">,</span>
+<a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="w">    </span><span class="nt">"price_per_hour"</span><span class="p">:</span><span class="w"> </span><span class="mf">36.0</span><span class="p">,</span>
 <a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a><span class="w">    </span><span class="nt">"min_charge"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.15</span>
 <a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="w">  </span><span class="p">},</span>
 <a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a><span class="w">  </span><span class="nt">"tags"</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span>
