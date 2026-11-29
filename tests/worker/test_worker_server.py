@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from zakuro import __version__
 from zakuro.worker import server
+from zakuro.worker.pricing import hardware_price
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +79,13 @@ def test_info_reports_name_from_environment(client: TestClient, monkeypatch) -> 
 
 
 def test_info_defaults_when_env_is_empty(client: TestClient, monkeypatch) -> None:
-    """Unset env gives a hostname-derived name, the zakuro type, and no tags."""
+    """Unset env gives a hostname-derived name, the zakuro type, no tags, and a
+    price from this machine's hardware instead of a flat ¥540."""
+
+    def _missing(*args: object, **kwargs: object) -> None:
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(subprocess, "run", _missing)
     for var in (
         "ZAKURO_WORKER_NAME",
         "ZAKURO_WORKER_TYPE",
@@ -93,7 +100,11 @@ def test_info_defaults_when_env_is_empty(client: TestClient, monkeypatch) -> Non
     assert info["name"].startswith("worker-")
     assert info["worker_type"] == "zakuro"
     assert info["tags"] == []
-    assert info["pricing"]["price_per_hour"] == 540.0
+    expected = hardware_price(
+        int(info["resources"]["cpus_total"]), info["resources"]["memory_total"], 0, None
+    )
+    assert info["pricing"]["price_per_hour"] == expected
+    assert info["pricing"]["price_per_hour"] != 540.0
 
 
 def test_info_reports_gpus_when_nvidia_smi_answers(client: TestClient, monkeypatch) -> None:

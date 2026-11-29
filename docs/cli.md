@@ -59,7 +59,7 @@ The worker consults these at startup or inside request handlers. All are optiona
 | `ZAKURO_WORKER_NAME` | `/info`, execution env | Human-readable worker name; falls back to `worker-<hostname>`. |
 | `ZAKURO_WORKER_TYPE` | `/info` | Label used by the broker for routing. Default `"zakuro"`. |
 | `ZAKURO_WORKER_TAGS` | `/info` | Comma-separated tags advertised in `/info.tags`. |
-| `ZAKURO_PRICE_PER_HOUR` | `/info.pricing` | Advertised hourly price in yen, used by the broker's billing logic. Default `540` (¥540/h). |
+| `ZAKURO_PRICE_PER_HOUR` | `/info.pricing` | Advertised hourly price in yen, used by the broker's billing logic. Unset, the worker prices itself from its hardware at market rates: ¥2.8 a CPU thread, ¥0.5 a GiB of memory, and per GPU by model (see `zakuro/worker/pricing.py`). |
 | `ZAKURO_MIN_CHARGE` | `/info.pricing` | Minimum per-job charge in yen. Default `0.15`. |
 
 All environment variables seen by the worker process are available inside dispatched functions — the worker does not filter `os.environ`.
@@ -98,7 +98,7 @@ Once running, the worker exposes the following endpoints. The only one a Zakuro 
     "storage_gb": 241
   },
   "pricing": {
-    "price_per_hour": 540.0,
+    "price_per_hour": 36.0,
     "min_charge": 0.15
   },
   "tags": []

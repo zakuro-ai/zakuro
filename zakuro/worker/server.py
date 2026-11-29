@@ -40,6 +40,7 @@ from zakuro.worker.envelope import EnvelopeRejectedError, unwrap_payload
 from zakuro.worker.executor import execute_function
 from zakuro.worker.pool import JobPool
 from zakuro.worker.posture import max_payload_bytes, validate_auth_config, validate_wire_config
+from zakuro.worker.pricing import advertised_price, hardware_price
 
 # Scoped dependencies built once at import so FastAPI captures them in its
 # dependant tree.
@@ -287,9 +288,11 @@ async def info() -> dict[str, Any]:
         vm = psutil.virtual_memory()
         memory_total = vm.total
         memory_available = vm.available
+        memory_known = True
     except ImportError:  # pragma: no cover - psutil ships with the [worker] extra
         memory_total = 8 * 1024 * 1024 * 1024
         memory_available = memory_total
+        memory_known = False
 
     gpus, gpu_model, gpu_vram_gb = await _gpu_info()
 
@@ -338,7 +341,12 @@ async def info() -> dict[str, Any]:
             "storage_gb": storage_gb_available,
         },
         "pricing": {
-            "price_per_hour": float(os.environ.get("ZAKURO_PRICE_PER_HOUR", "540")),
+            # The owner's price, else what this hardware rents for
+            # (zakuro/worker/pricing.py) rather than a flat ¥540.
+            "price_per_hour": advertised_price(
+                os.environ.get("ZAKURO_PRICE_PER_HOUR"),
+                hardware_price(cpus, memory_total if memory_known else None, gpus, gpu_model),
+            ),
             "min_charge": float(os.environ.get("ZAKURO_MIN_CHARGE", "0.15")),
         },
         "tags": os.environ.get("ZAKURO_WORKER_TAGS", "").split(",")
