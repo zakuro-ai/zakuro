@@ -1,4 +1,4 @@
-"""Tests for zakuro.model — the zk.model(uri).chat(...)/.transcribe(...) SDK surface."""
+"""Tests for zakuro.model — the zk.model(uri).chat(...)/.transcribe(...)/.predict(...) SDK surface."""
 
 from __future__ import annotations
 
@@ -526,3 +526,191 @@ def test_chat_hub_without_key_names_env_var(monkeypatch):
     with pytest.raises(ModelInferenceError, match="ZAKURO_API_KEY"):
         zk.model(VALID_UUID).chat([{"role": "user", "content": "hi"}])
     assert not called
+
+
+# --- charged_zkcr: what the hub's /infer and /transcribe actually send -------
+
+
+def test_chat_hub_reads_charged_zkcr(monkeypatch):
+    """The hub's InferResponse carries `charged_zkcr`, not `charged`."""
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    _capture_post(
+        monkeypatch,
+        _FakeResponse(200, {"content": "hi", "charged_zkcr": "0.045000", "balance": "1.0"}),
+    )
+    result = zk.model(VALID_UUID).chat([{"role": "user", "content": "hi"}])
+    assert result.charged == pytest.approx(0.045)
+    assert isinstance(result.charged, float)
+
+
+def test_chat_broker_reads_charged_zkcr(monkeypatch):
+    _capture_post(monkeypatch, _FakeResponse(200, {"content": "x", "charged_zkcr": "0.63"}))
+    result = zk.model(VALID_UUID, broker="http://127.0.0.1:9000").chat(
+        [{"role": "user", "content": "hi"}]
+    )
+    assert result.charged == pytest.approx(0.63)
+
+
+def test_charged_zkcr_wins_over_charged(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    _capture_post(
+        monkeypatch,
+        _FakeResponse(200, {"content": "x", "charged_zkcr": "0.5", "charged": "9.9"}),
+    )
+    result = zk.model(VALID_UUID).chat([{"role": "user", "content": "hi"}])
+    assert result.charged == pytest.approx(0.5)
+
+
+def test_charged_missing_is_zero(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    _capture_post(monkeypatch, _FakeResponse(200, {"content": "x"}))
+    result = zk.model(VALID_UUID).chat([{"role": "user", "content": "hi"}])
+    assert result.charged == 0.0
+
+
+def test_transcribe_reads_charged_zkcr(tmp_path, monkeypatch):
+    payload = _transcribe_payload(charged_zkcr="0.165000")
+    del payload["charged"]
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: _FakeTranscribeResponse(200, payload))
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"x")
+    result = zk.model(VALID_UUID, hub="https://hub.example").transcribe(str(clip))
+    assert result.charged == pytest.approx(0.165)
+
+
+# --- predict: POST {hub}/api/models/{id}/predict ------------------------------
+
+
+def _capture_predict(monkeypatch, response):
+    captured: dict = {}
+
+    def fake_post(url, json=None, files=None, headers=None, timeout=None):
+        captured.update(url=url, json=json, headers=headers, timeout=timeout)
+        if files is not None:
+            filename, stream = files["file"]
+            captured["filename"] = filename
+            captured["content"] = stream.read()
+        captured["files"] = files
+        return response
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    return captured
+
+
+def test_predict_posts_json_inputs_and_returns_answer(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    answer = {"prediction": "yes", "probabilities": {"yes": 0.9, "no": 0.1}}
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, answer))
+
+    result = zk.model(f"zc://{VALID_UUID}").predict([{"age": 41}])
+
+    assert captured["url"] == f"https://hub.zakuro-ai.com/api/models/{VALID_UUID}/predict"
+    assert captured["headers"] == {"Authorization": "Bearer zk_k"}
+    assert captured["json"] == {"inputs": [{"age": 41}]}
+    assert captured["files"] is None
+    assert result == answer
+
+
+def test_predict_forwards_extra_params_in_json_body(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, {"text": "x"}))
+    zk.model(VALID_UUID).predict("a prompt", max_new_tokens=16)
+    assert captured["json"] == {"inputs": "a prompt", "max_new_tokens": 16}
+
+
+def test_predict_without_inputs_sends_empty_json_object(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, {}))
+    zk.model(VALID_UUID).predict()
+    assert captured["json"] == {}
+
+
+def test_predict_file_path_is_uploaded_as_multipart(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, {"labels": ["cat"]}))
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"jpeg-bytes")
+
+    result = zk.model(f"zc://model-{VALID_UUID}").predict(file=photo)
+
+    assert captured["url"] == f"https://hub.zakuro-ai.com/api/models/{VALID_UUID}/predict"
+    assert captured["json"] is None
+    assert captured["filename"] == "photo.jpg"
+    assert captured["content"] == b"jpeg-bytes"
+    assert result == {"labels": ["cat"]}
+
+
+def test_predict_file_object_uses_its_basename(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, {}))
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"wav")
+    with open(clip, "rb") as fh:
+        zk.model(VALID_UUID).predict(file=fh)
+    assert captured["filename"] == "clip.wav"
+    assert captured["content"] == b"wav"
+
+
+def test_predict_rejects_inputs_and_file_together(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    called = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: called.append(1))
+    with pytest.raises(ValueError, match="not both"):
+        zk.model(VALID_UUID).predict([1, 2], file=tmp_path / "x.jpg")
+    assert not called
+
+
+def test_predict_api_key_argument_and_hub_argument(monkeypatch):
+    monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
+    captured = _capture_predict(monkeypatch, _FakeResponse(200, {}))
+    zk.model(VALID_UUID, hub="https://hub.example/", api_key="zk_1_secret").predict([1])
+    assert captured["url"] == f"https://hub.example/api/models/{VALID_UUID}/predict"
+    assert captured["headers"] == {"Authorization": "Bearer zk_1_secret"}
+
+
+def test_predict_without_key_names_env_var(monkeypatch):
+    monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
+    called = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: called.append(1))
+    with pytest.raises(ModelInferenceError, match="ZAKURO_API_KEY"):
+        zk.model(VALID_UUID).predict([1])
+    assert not called
+
+
+def test_predict_refuses_key_over_plain_http(monkeypatch):
+    from zakuro.security import InsecureTransportError
+
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    called = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: called.append(1))
+    with pytest.raises(InsecureTransportError):
+        zk.model(VALID_UUID, hub="http://hub.example").predict([1])
+    assert not called
+
+
+@pytest.mark.parametrize(
+    "status, detail",
+    [
+        (401, {"errors": ["invalid API key"]}),
+        (404, {"errors": ["model not found"]}),
+        (409, {"errors": ["this model was not trained in L'Atelier"]}),
+        (502, {"errors": ["runner infer failed: boom"]}),
+    ],
+)
+def test_predict_error_statuses_raise_with_hub_message(monkeypatch, status, detail):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    _capture_predict(monkeypatch, _FakeResponse(status, {"detail": detail}))
+    with pytest.raises(ModelInferenceError, match=rf"{status}.*{detail['errors'][0][:12]}"):
+        zk.model(VALID_UUID).predict([1])
+
+
+def test_predict_transport_failure_wrapped(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+
+    def boom(*a, **k):
+        raise httpx.ConnectError("nope")
+
+    monkeypatch.setattr(httpx, "post", boom)
+    with pytest.raises(ModelInferenceError, match="Failed to reach hub"):
+        zk.model(VALID_UUID).predict([1])

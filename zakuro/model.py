@@ -6,7 +6,9 @@ serving a given model. The Zakuro hub separately exposes
 ``POST {hub}/api/models/{model_id}/transcribe`` for speech-to-text, billed
 per second of audio. The two live on different services — the broker picks a
 live provider for a running model, while the hub bills and meters a specific
-model endpoint directly — so this module carries both:
+model endpoint directly — so this module carries both. Models trained in
+L'Atelier answer on ``POST {hub}/api/models/{model_id}/predict``
+(:meth:`Model.predict`):
 
     >>> import zakuro as zk
     >>> result = zk.model("zc://<uuid>").chat([{"role": "user", "content": "hi"}])
@@ -15,6 +17,8 @@ model endpoint directly — so this module carries both:
     >>> transcript = zk.model("zc://<uuid>").transcribe("clip.wav")
     >>> transcript.text
     '...'
+    >>> zk.model("zc://<uuid>").predict(file="photo.jpg")
+    {...}
 
 Routing of :meth:`Model.chat`:
     - With ``broker=`` or the ``ZAKURO_BROKER`` environment variable set, the
@@ -23,7 +27,8 @@ Routing of :meth:`Model.chat`:
     - Otherwise it goes to the hub, ``POST {hub}/api/models/{uuid}/infer``,
       authenticated with ``ZAKURO_API_KEY``. There is no public broker.
 
-Hub resolution (used by :meth:`Model.chat` and :meth:`Model.transcribe`):
+Hub resolution (used by :meth:`Model.chat`, :meth:`Model.transcribe` and
+:meth:`Model.predict`):
     - ``hub=`` passed explicitly to :func:`model` / :class:`Model` is used
       verbatim.
     - Otherwise :func:`zakuro.hub.resolve_hub_url`: ``ZAKURO_API_URL``, then
@@ -95,6 +100,20 @@ def _coerce_float(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _charged(data: dict) -> float:
+    """What a response says the call was charged, as a float.
+
+    The hub's ``/infer`` and ``/transcribe`` send ``charged_zkcr`` (a decimal
+    string, in yen despite the legacy name); a broker's ``/infer`` sends
+    ``charged``. Read the hub's key first and fall back to the broker's, so
+    both paths report what was actually charged instead of ``0.0``.
+    """
+    value = data.get("charged_zkcr")
+    if value is None:
+        value = data.get("charged", 0.0)
+    return _coerce_float(value)
 
 
 def _model_uuid(uri: str) -> str:
@@ -254,7 +273,7 @@ class Model:
         return ChatResult(
             content=data.get("content", ""),
             usage=data.get("usage", {}),
-            charged=data.get("charged", 0.0),
+            charged=_charged(data),
             provider=data.get("provider", ""),
         )
 
@@ -290,7 +309,7 @@ class Model:
         return ChatResult(
             content=data.get("content", ""),
             usage=data.get("usage", {}),
-            charged=_coerce_float(data.get("charged", 0.0)),
+            charged=_charged(data),
             provider="hub",
         )
 
@@ -383,9 +402,95 @@ class Model:
             duration_s=_coerce_float(result.get("duration_s", 0.0)),
             billed_seconds=int(result.get("billed_seconds", 0) or 0),
             truncated=bool(result.get("truncated", False)),
-            charged=_coerce_float(result.get("charged", 0.0)),
+            charged=_charged(result),
             balance=_coerce_float(result.get("balance", 0.0)),
         )
+
+    def predict(
+        self,
+        inputs: Any = None,
+        *,
+        file: str | Path | BinaryIO | None = None,
+        **params: Any,
+    ) -> Any:
+        """Run a model trained in L'Atelier on one input, via the hub.
+
+        Calls ``POST {hub}/api/models/{uuid}/predict``, which takes one of two
+        request shapes:
+
+        - a JSON body ``{"inputs": inputs, **params}`` (tabular rows, a
+          prompt), e.g. ``model.predict([{"age": 41, "income": 52000}])``;
+        - a multipart upload whose ``file`` field is one image or audio clip,
+          e.g. ``model.predict(file="photo.jpg")``.
+
+        The hub only serves the model's owner, and answers ``409`` for a model
+        not trained in L'Atelier (use :meth:`chat` or :meth:`transcribe`).
+
+        Args:
+            inputs: The model's input, sent as ``"inputs"`` in a JSON body.
+                Omitted from the body when ``None``.
+            file: An image or audio clip to upload instead of ``inputs`` — a
+                path (``str`` or :class:`~pathlib.Path`) or an open binary
+                file object, sent under its basename (or ``"upload"``).
+            **params: Extra fields forwarded as-is in the JSON body. The
+                multipart shape carries only the file, so they cannot be
+                combined with ``file``.
+
+        Returns:
+            The hub's JSON answer, passed through as decoded: its shape depends
+            on the model's task (top-k labels, boxes, a prediction with
+            probabilities, generated text).
+
+        Raises:
+            ValueError: If ``file`` is combined with ``inputs`` or ``**params``.
+            ModelInferenceError: If the hub returns a non-2xx response, or no
+                API key is available.
+        """
+        if file is not None and (inputs is not None or params):
+            raise ValueError(
+                "predict() takes either inputs (a JSON body) or file= (an upload), not both."
+            )
+
+        api_key = self._api_key or os.environ.get("ZAKURO_API_KEY")
+        if not api_key:
+            raise ModelInferenceError(
+                "No API key: set the ZAKURO_API_KEY environment variable "
+                "(or pass api_key=) to call a model through the hub."
+            )
+        hub_url = self.hub_url
+        ensure_secure_for_key(hub_url)
+        url = f"{hub_url}/api/models/{_model_uuid(self.uri)}/predict"
+        headers = {"Authorization": f"Bearer {api_key}"}
+
+        if file is None:
+            body = dict(params)
+            if inputs is not None:
+                body["inputs"] = inputs
+            return self._post_predict(url, headers, json=body)
+
+        # Streamed, not read into memory, as in transcribe().
+        if isinstance(file, (str, Path)):
+            path = Path(file)
+            with open(path, "rb") as fh:
+                return self._post_predict(url, headers, files={"file": (path.name, fh)})
+        filename = Path(getattr(file, "name", None) or "upload").name
+        return self._post_predict(url, headers, files={"file": (filename, file)})
+
+    def _post_predict(self, url: str, headers: dict, **request: Any) -> Any:
+        try:
+            response = httpx.post(url, headers=headers, timeout=_INFER_TIMEOUT, **request)
+        except httpx.HTTPError as exc:
+            raise ModelInferenceError(
+                f"Failed to reach hub at {self.hub_url} for model {self.uri}: {exc}"
+            ) from exc
+
+        if response.status_code < 200 or response.status_code >= 300:
+            message = _extract_error_message(response)
+            raise ModelInferenceError(
+                f"Prediction request for model {self.uri} failed "
+                f"({response.status_code}): {message}"
+            )
+        return response.json()
 
     def __repr__(self) -> str:
         return f"Model(uri={self.uri!r}, broker={self.broker_url!r})"

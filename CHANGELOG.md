@@ -41,6 +41,19 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
   worker prices and the `users.balance` column (was `credits_balance`) are in
   yen. JWT scope example `admin:credits` → `admin:balance`.
 
+### Added
+
+- `Model.predict(inputs)` / `Model.predict(file=...)` calls the hub's
+  `POST /api/models/{id}/predict` for models trained in L'Atelier (JSON
+  `{"inputs": ...}` body or a multipart `file` upload) and returns the hub's
+  task-shaped JSON answer — the call the hub's model-page snippets show.
+
+### Fixed
+
+- `ChatResult.charged` and `TranscriptResult.charged` were always `0.0` on the
+  hub path: the hub's `/infer` and `/transcribe` send `charged_zkcr`. The SDK
+  now reads `charged_zkcr`, falling back to `charged`.
+
 ## [0.2.24] - 2026-09-07
 
 ### Added
