@@ -30,8 +30,10 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
   "Insufficient balance".
 - `processor_options["budget_credits"]` → `processor_options["budget"]` (yen),
   sent as `budget` in `X-Zakuro-Requirements`.
-- `ChatResult.charged_zkcr` → `ChatResult.charged`; `/infer` responses carry
-  `charged`.
+- `ChatResult.charged_zkcr` → `ChatResult.charged`. The value comes from the
+  `charged_zkcr` field the hub's `/infer` and `/transcribe` responses send (in
+  yen despite the legacy name); a broker `/infer` reply's `charged` is still
+  accepted.
 - Worker defaults: `ZAKURO_PRICE_PER_HOUR` 3.6 → 540 (¥540/h),
   `ZAKURO_MIN_CHARGE` 0.001 → 0.15 (¥0.15).
 - `Compute.price_per_hour` is documented in yen/h; the suggested
@@ -40,6 +42,22 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
 - Docker: `docker/init-credits.sh` → `docker/init-balance.sh`; seed amounts,
   worker prices and the `users.balance` column (was `credits_balance`) are in
   yen. JWT scope example `admin:credits` → `admin:balance`.
+
+### Added
+
+- `Model.predict(inputs)` / `Model.predict(file=...)` calls the hub's
+  `POST /api/models/{id}/predict` for models trained in L'Atelier (JSON
+  `{"inputs": ...}` body or a multipart `file` upload) and returns the hub's
+  task-shaped JSON answer — the call the hub's model-page snippets show.
+
+### Fixed
+
+- `ChatResult.charged` and `TranscriptResult.charged` were always `0.0` on the
+  hub path: the hub's `/infer` and `/transcribe` send `charged_zkcr`. The SDK
+  now reads `charged_zkcr`, falling back to `charged`.
+- Hub `Model.chat()` sent the API key over plain `http://` to a non-loopback,
+  non-mesh hub; it now raises `InsecureTransportError` first, like
+  `transcribe()` and `predict()` (ZAKURO-0017).
 
 ## [0.2.24] - 2026-09-07
 
