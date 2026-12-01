@@ -30,8 +30,10 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
   "Insufficient balance".
 - `processor_options["budget_credits"]` → `processor_options["budget"]` (yen),
   sent as `budget` in `X-Zakuro-Requirements`.
-- `ChatResult.charged_zkcr` → `ChatResult.charged`; `/infer` responses carry
-  `charged`.
+- `ChatResult.charged_zkcr` → `ChatResult.charged`. The value comes from the
+  `charged_zkcr` field the hub's `/infer` and `/transcribe` responses send (in
+  yen despite the legacy name); a broker `/infer` reply's `charged` is still
+  accepted.
 - Worker defaults: `ZAKURO_PRICE_PER_HOUR` 3.6 → 540 (¥540/h),
   `ZAKURO_MIN_CHARGE` 0.001 → 0.15 (¥0.15).
 - `Compute.price_per_hour` is documented in yen/h; the suggested
