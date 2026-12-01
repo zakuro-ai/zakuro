@@ -53,6 +53,9 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
 - `ChatResult.charged` and `TranscriptResult.charged` were always `0.0` on the
   hub path: the hub's `/infer` and `/transcribe` send `charged_zkcr`. The SDK
   now reads `charged_zkcr`, falling back to `charged`.
+- Hub `Model.chat()` sent the API key over plain `http://` to a non-loopback,
+  non-mesh hub; it now raises `InsecureTransportError` first, like
+  `transcribe()` and `predict()` (ZAKURO-0017).
 
 ## [0.2.24] - 2026-09-07
 

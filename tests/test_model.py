@@ -714,3 +714,36 @@ def test_predict_transport_failure_wrapped(monkeypatch):
     monkeypatch.setattr(httpx, "post", boom)
     with pytest.raises(ModelInferenceError, match="Failed to reach hub"):
         zk.model(VALID_UUID).predict([1])
+
+
+# --- ZAKURO-0017: hub chat() never sends the key over plain http -------------
+
+
+def test_chat_hub_refuses_key_over_plain_http(monkeypatch):
+    from zakuro.security import InsecureTransportError
+
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    called = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: called.append(1))
+    with pytest.raises(InsecureTransportError):
+        zk.model(VALID_UUID, hub="http://hub.example").chat([{"role": "user", "content": "hi"}])
+    assert not called
+
+
+@pytest.mark.parametrize("hub", ["http://127.0.0.1:8000", "http://localhost:8000"])
+def test_chat_hub_allows_key_over_loopback_http(monkeypatch, hub):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    captured = _capture_post(monkeypatch, _FakeResponse(200, {"content": "x"}))
+    zk.model(VALID_UUID, hub=hub).chat([{"role": "user", "content": "hi"}])
+    assert captured["url"] == f"{hub}/api/models/{VALID_UUID}/infer"
+    assert captured["headers"] == {"Authorization": "Bearer zk_k"}
+
+
+def test_chat_hub_plain_http_allowed_with_opt_in(monkeypatch):
+    monkeypatch.setenv("ZAKURO_API_KEY", "zk_k")
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
+    captured = _capture_post(monkeypatch, _FakeResponse(200, {"content": "x"}))
+    zk.model(VALID_UUID, hub="http://hub.example").chat([{"role": "user", "content": "hi"}])
+    assert captured["url"] == f"http://hub.example/api/models/{VALID_UUID}/infer"

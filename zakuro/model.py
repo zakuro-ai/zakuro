@@ -285,6 +285,7 @@ class Model:
                 "(or pass api_key=) to call a model through the hub."
             )
         hub_url = self.hub_url
+        ensure_secure_for_key(hub_url)
         url = f"{hub_url}/api/models/{_model_uuid(self.uri)}/infer"
         body = {"messages": messages, "max_tokens": max_tokens, **params}
         try:
