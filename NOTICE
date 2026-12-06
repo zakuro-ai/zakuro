@@ -21,12 +21,16 @@ Python runtime dependencies
 --- Apache 2.0 (1 package(s)) ---
   * ray 2.53.0  <https://github.com/ray-project/ray>
 
---- Apache Software License (6 package(s)) ---
+--- Apache 2.0; Apache Software License (2 package(s)) ---
   * googleapis-common-protos 1.75.0  <https://github.com/googleapis/google-cloud-python/tree/main/packages/googleapis-common-protos>
-  * minio 7.2.20  <https://github.com/minio/minio-py>
-  * pyOpenSSL 26.0.0  <https://pyopenssl.org/>
-  * requests 2.32.5  <https://requests.readthedocs.io>
   * sortedcontainers 2.4.0  <http://www.grantjenks.com/docs/sortedcontainers/>
+
+--- Apache License, Version 2.0; Apache Software License (1 package(s)) ---
+  * pyOpenSSL 26.0.0  <https://pyopenssl.org/>
+
+--- Apache Software License; Apache-2.0 (3 package(s)) ---
+  * minio 7.2.20  <https://github.com/minio/minio-py>
+  * requests 2.32.5  <https://requests.readthedocs.io>
   * tornado 6.5.4  <http://www.tornadoweb.org/>
 
 --- Apache Software License; MIT License (1 package(s)) ---
@@ -65,20 +69,21 @@ Python runtime dependencies
   * bsdiff4 1.2.6  <https://github.com/ilanschnell/bsdiff4>
   * partd 1.4.2  <http://github.com/dask/partd/>
 
---- BSD License (10 package(s)) ---
+--- BSD License (2 package(s)) ---
+  * Jinja2 3.1.6  <https://github.com/pallets/jinja/>
+  * py4j 0.10.9.9  <https://www.py4j.org/>
+
+--- BSD License; BSD, Public Domain; Public Domain (1 package(s)) ---
+  * pycryptodome 3.23.0  <https://www.pycryptodome.org>
+
+--- BSD License; BSD-2-Clause (2 package(s)) ---
+  * locket 1.0.0  <http://github.com/mwilliamson/locket.py>
+  * Pygments 2.19.2  <https://pygments.org>
+
+--- BSD License; BSD-3-Clause (3 package(s)) ---
   * asgiref 3.11.1  <https://github.com/django/asgiref/>
   * cloudpickle 3.1.2  <https://github.com/cloudpipe/cloudpickle>
   * httpx 0.28.1  <https://github.com/encode/httpx>
-  * Jinja2 3.1.6  <https://github.com/pallets/jinja/>
-  * locket 1.0.0  <http://github.com/mwilliamson/locket.py>
-  * nodeenv 1.10.0  <https://github.com/ekalinin/nodeenv>
-  * py4j 0.10.9.9  <https://www.py4j.org/>
-  * pyasn1_modules 0.4.2  <https://github.com/pyasn1/pyasn1-modules>
-  * Pygments 2.19.2  <https://pygments.org>
-  * zict 3.0.0  <http://zict.readthedocs.io/en/latest/>
-
---- BSD License; Public Domain (1 package(s)) ---
-  * pycryptodome 3.23.0  <https://www.pycryptodome.org>
 
 --- BSD-2-Clause (3 package(s)) ---
   * pyasn1 0.6.3  <https://github.com/pyasn1/pyasn1>
@@ -102,6 +107,11 @@ Python runtime dependencies
   * toolz 1.1.0  <https://github.com/pytoolz/toolz>
   * uvicorn 0.40.0  <https://uvicorn.dev/>
   * websockets 16.0  <https://github.com/python-websockets/websockets>
+
+--- BSD; BSD License (3 package(s)) ---
+  * nodeenv 1.10.0  <https://github.com/ekalinin/nodeenv>
+  * pyasn1_modules 0.4.2  <https://github.com/pyasn1/pyasn1-modules>
+  * zict 3.0.0  <http://zict.readthedocs.io/en/latest/>
 
 --- MIT (29 package(s)) ---
   * annotated-doc 0.0.4  <https://github.com/fastapi/annotated-doc>
@@ -134,27 +144,31 @@ Python runtime dependencies
   * urllib3 2.6.3  <https://github.com/urllib3/urllib3/blob/main/CHANGES.rst>
   * virtualenv 20.36.1  <https://github.com/pypa/virtualenv>
 
---- MIT License (8 package(s)) ---
+--- MIT License (2 package(s)) ---
   * annotated-types 0.7.0  <https://github.com/annotated-types/annotated-types>
+  * ruff 0.15.0  <https://docs.astral.sh/ruff>
+
+--- MIT OR Apache-2.0 (1 package(s)) ---
+  * structlog 26.1.0  <https://github.com/hynek/structlog/blob/main/CHANGELOG.md>
+
+--- MIT; MIT License (6 package(s)) ---
   * h11 0.16.0  <https://github.com/python-hyper/h11>
   * librt 0.7.8  <https://github.com/mypyc/librt>
   * mypy 1.19.1  <https://www.mypy-lang.org/>
   * pluggy 1.6.0  <UNKNOWN>
   * PyYAML 6.0.3  <https://pyyaml.org/>
-  * ruff 0.15.0  <https://docs.astral.sh/ruff>
   * watchfiles 1.1.1  <https://github.com/samuelcolvin/watchfiles>
 
---- MIT OR Apache-2.0 (1 package(s)) ---
-  * structlog 26.1.0  <https://github.com/hynek/structlog/blob/main/CHANGELOG.md>
-
---- Mozilla Public License 2.0 (MPL 2.0) (2 package(s)) ---
-  * certifi 2026.1.4  <https://github.com/certifi/python-certifi>
+--- Mozilla Public License 2.0 (MPL 2.0) (1 package(s)) ---
   * pathspec 1.0.4  <https://python-path-specification.readthedocs.io/en/latest/index.html>
+
+--- MPL-2.0; Mozilla Public License 2.0 (MPL 2.0) (1 package(s)) ---
+  * certifi 2026.1.4  <https://github.com/certifi/python-certifi>
 
 --- PSF-2.0 (1 package(s)) ---
   * typing_extensions 4.15.0  <https://github.com/python/typing_extensions>
 
---- Python Software Foundation License (1 package(s)) ---
+--- PSF-2.0; Python Software Foundation License (1 package(s)) ---
   * distlib 0.4.0  <https://github.com/pypa/distlib>
 
 --- Unlicense (1 package(s)) ---
