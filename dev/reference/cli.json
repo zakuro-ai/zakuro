@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/reference_manifest.py",
+  "commands": {
+    "zakuro": {
+      "entry_point": "zakuro.cli.main:main",
+      "description": "Zakuro setup and diagnostics CLI.",
+      "flags": [
+        {
+          "flags": [
+            "--version"
+          ],
+          "dest": "version",
+          "action": "version",
+          "nargs": 0,
+          "help": "show program's version number and exit"
+        }
+      ],
+      "subcommands": {
+        "init": {
+          "help": "Interactive setup wizard.",
+          "flags": [
+            {
+              "flags": [
+                "--mode"
+              ],
+              "dest": "mode",
+              "choices": [
+                "local",
+                "distributed"
+              ],
+              "default": null,
+              "help": "Skip the mode prompt."
+            },
+            {
+              "flags": [
+                "--api-key"
+              ],
+              "dest": "api_key",
+              "default": null,
+              "help": "Skip the API-key prompt."
+            },
+            {
+              "flags": [
+                "--dashboard-url"
+              ],
+              "dest": "dashboard_url",
+              "default": null,
+              "help": "Skip the dashboard-URL prompt (e.g. https://hub.zakuro-ai.com)."
+            },
+            {
+              "flags": [
+                "--install-zc"
+              ],
+              "dest": "install_zc",
+              "action": "store_true",
+              "nargs": 0,
+              "default": null,
+              "help": "Install the `zc` CLI without prompting."
+            },
+            {
+              "flags": [
+                "--no-install-zc"
+              ],
+              "dest": "install_zc",
+              "action": "store_false",
+              "nargs": 0,
+              "default": null,
+              "help": "Skip installing `zc`."
+            },
+            {
+              "flags": [
+                "--yes",
+                "-y"
+              ],
+              "dest": "yes",
+              "action": "store_true",
+              "nargs": 0,
+              "default": false,
+              "help": "Assume yes for all confirmation prompts."
+            },
+            {
+              "flags": [
+                "--path"
+              ],
+              "dest": "path",
+              "default": null,
+              "help": "Write a starter config file to PATH non-interactively (no wizard)."
+            },
+            {
+              "flags": [
+                "--force"
+              ],
+              "dest": "force",
+              "action": "store_true",
+              "nargs": 0,
+              "default": false,
+              "help": "With --path: overwrite an existing file."
+            }
+          ]
+        },
+        "doctor": {
+          "help": "Verify the install.",
+          "flags": [
+            {
+              "flags": [
+                "--no-probe"
+              ],
+              "dest": "no_probe",
+              "action": "store_true",
+              "nargs": 0,
+              "default": false,
+              "help": "Skip network backend probing (offline)."
+            }
+          ]
+        },
+        "config": {
+          "help": "Read fields from ~/.zakuro/config.yaml.",
+          "flags": [],
+          "subcommands": {
+            "get": {
+              "help": "Print a single field's value.",
+              "positionals": [
+                {
+                  "name": "key",
+                  "nargs": "?",
+                  "required": false,
+                  "default": null,
+                  "help": "Config field name (e.g. auth_token, default_host). Omit to print all."
+                }
+              ],
+              "flags": [
+                {
+                  "flags": [
+                    "--json"
+                  ],
+                  "dest": "json",
+                  "action": "store_true",
+                  "nargs": 0,
+                  "default": false,
+                  "help": "Emit JSON."
+                }
+              ]
+            }
+          }
+        },
+        "allocator": {
+          "help": "Inspect AdaptiveCompute decision logs.",
+          "flags": [],
+          "subcommands": {
+            "replay": {
+              "help": "Summarise a decision-log JSONL file.",
+              "positionals": [
+                {
+                  "name": "log",
+                  "required": true,
+                  "help": "Path to the decision log (default written to ~/.zakuro/allocator.jsonl)."
+                }
+              ],
+              "flags": [
+                {
+                  "flags": [
+                    "--json"
+                  ],
+                  "dest": "json",
+                  "action": "store_true",
+                  "nargs": 0,
+                  "default": false,
+                  "help": "Emit JSON."
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "zakuro-worker": {
+      "entry_point": "zakuro.worker.cli:main",
+      "description": "Zakuro Worker Server",
+      "epilog": "The worker requires the `[worker]` extra (fastapi, uvicorn, psutil, aioquic). Core `pip install zakuro-ai` ships the client only; run `pip install 'zakuro-ai[worker]'` or `uv sync --extra worker` before starting a worker. A non-loopback --host needs caller authentication (ZAKURO_AUTH_REQUIRED, ZAKURO_WIRE or ZAKURO_CERT_DIR) or ZAKURO_INSECURE_BIND=1.",
+      "flags": [
+        {
+          "flags": [
+            "--host"
+          ],
+          "dest": "host",
+          "default": "0.0.0.0",
+          "help": "Bind address (default: 0.0.0.0 or $ZAKURO_HOST)."
+        },
+        {
+          "flags": [
+            "--port"
+          ],
+          "dest": "port",
+          "type": "int",
+          "default": null,
+          "help": "Bind port. Default 3960 for --transport http, 4433 for quic."
+        },
+        {
+          "flags": [
+            "--worker-name"
+          ],
+          "dest": "worker_name",
+          "default": null,
+          "help": "Override ZAKURO_WORKER_NAME."
+        },
+        {
+          "flags": [
+            "--transport"
+          ],
+          "dest": "transport",
+          "choices": [
+            "http",
+            "quic"
+          ],
+          "default": "http",
+          "help": "Transport protocol. 'quic' drops FastAPI/uvicorn in favour of aioquic."
+        }
+      ]
+    }
+  }
+}
