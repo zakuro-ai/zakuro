@@ -160,3 +160,74 @@ def test_failure_after_a_connect_retry_is_not_retried_again(monkeypatch, exc):
     assert fake.posts == 2
     assert all(not r.ok and "unreachable" in r.error for r in results)
     assert task.reconciliation.charges == []
+    assert len(task.reconciliation.ambiguous_batches) == 1
+    assert task.reconciliation.needs_reconciliation is True
+
+
+@pytest.mark.skipif(
+    task_mod.OBSERVED is None,
+    reason="weighted placement is proprietary and excluded from public builds",
+)
+def test_observed_throughput_excludes_retry_backoff_and_failed_attempts(monkeypatch):
+    # ZAK-0014: only the answering attempt is timed for OBSERVED; backoff sleeps
+    # on pre-charge connect retries must not distort observed throughput.
+    from zakuro.mesh import NodeInfo
+
+    now = [10.0]
+    monkeypatch.setattr(task_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(task_mod.time, "sleep", lambda _s: now.__setitem__(0, now[0] + 5.0))
+    recorded: list[tuple[str, int, float]] = []
+    monkeypatch.setattr(
+        task_mod.OBSERVED, "record", lambda nid, n, secs: recorded.append((nid, n, secs))
+    )
+
+    class TimedFlaky(Flaky):
+        def post(self, url, content=b"", headers=None, **kw):
+            reply = super().post(url, content=content, headers=headers, **kw)
+            now[0] += 0.2
+            return reply
+
+    fake = TimedFlaky([httpx.ConnectError("refused")])
+    monkeypatch.setattr(httpx, "Client", fake)
+    node = NodeInfo(
+        endpoint="192.0.2.1:9000",
+        node_id="zc://node-0000000000000001",
+        name="n1",
+        workers={"w1"},
+    )
+    task = Task(retry_backoff=-1.0)  # negative backoff clamped to 0.0
+    assert task.retry_backoff == 0.0
+    for i in range(3):
+        task.add(double, i)
+    results = task.run([node])
+
+    assert fake.posts == 2
+    assert [r.ok for r in results] == [True] * 3
+    assert task.reconciliation.ambiguous_batches == []
+    assert task.reconciliation.needs_reconciliation is False
+    assert len(recorded) == 1
+    assert recorded[0][0] == node.node_id
+    assert recorded[0][1] == 3
+    assert recorded[0][2] == pytest.approx(0.2)
+
+
+def test_ambiguous_failure_reconciles_instead_of_double_charging(monkeypatch):
+    # Ambiguous ReadTimeout is never auto-retried; with reconcile=True,
+    # authoritative dashboard readings expose a charge that landed server-side.
+    balances = [1500.0, 1425.0]
+    monkeypatch.setattr(task_mod, "dashboard_balance", lambda *_a, **_k: balances.pop(0))
+    monkeypatch.setattr(task_mod, "settled_balance", lambda *_a, **_k: balances.pop(0))
+
+    fake = Flaky([httpx.ReadTimeout("timed out after send")])
+    monkeypatch.setattr(httpx, "Client", fake)
+    task = Task(connect_retries=3)
+    for i in range(2):
+        task.add(double, i)
+    results = task.run(reconcile=True)
+
+    assert fake.posts == 1
+    assert all(not r.ok for r in results)
+    assert len(task.reconciliation.ambiguous_batches) == 1
+    assert task.reconciliation.needs_reconciliation is False  # reconciled authoritatively
+    assert task.reconciliation.drift == pytest.approx(75.0)
+    assert task.reconciliation.agrees is False

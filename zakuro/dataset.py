@@ -34,12 +34,11 @@ import httpx
 
 #: Production marketplace API.
 #:
-#: `hub.zakuro-ai.com` is the live prod host -- Cloudflare-proxied, publicly
-#: reachable, and serving `/api/datasets`. The retired dashboard host has no
-#: DNS record, so a default pointing at it would fail to resolve rather than
-#: fail to authenticate.
+#: ``hub.zakuro-ai.com`` is the live production hub -- Cloudflare-proxied,
+#: publicly reachable, and serving ``/api/datasets`` -- matching the production
+#: default used by ``zc`` and the rest of the SDK.
 PROD_API_URL = "https://hub.zakuro-ai.com"
-#: Staging. stg.hub serves the whole API in-process.
+#: Staging marketplace API (``stg.hub.zakuro-ai.com`` serves the API in-process).
 STAGING_API_URL = "https://stg.hub.zakuro-ai.com"
 
 _UUID_RE = re.compile(

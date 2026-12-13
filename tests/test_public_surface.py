@@ -14,7 +14,6 @@ EXPECTED_PUBLIC = {
     "cls",
     "Fn",
     "Compute",
-    "AdaptiveCompute",
     # Shipped in the public 0.2.24 surface (zakuro-ai/zakuro); reconciled here.
     "Dataset",
     "dataset",

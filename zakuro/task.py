@@ -36,6 +36,7 @@ Sampling *during* a long Task does cost a request per tick, so it is opt-in via
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import random
@@ -52,7 +53,12 @@ from typing import Any
 import cloudpickle
 
 from zakuro.mesh import local_broker
-from zakuro.placement import OBSERVED, allocate, deal
+from zakuro.receipts import (
+    RECEIPT_HEADER,
+    WANT_RECEIPT_HEADER,
+    Receipt,
+    parse_receipt_header,
+)
 from zakuro.reconcile import (
     BalancePoller,
     Charge,
@@ -60,6 +66,33 @@ from zakuro.reconcile import (
     dashboard_balance,
     settled_balance,
 )
+
+_placement_mod: Any | None
+try:
+    _placement_mod = importlib.import_module("zakuro.placement")
+except ImportError:
+    _placement_mod = None
+
+OBSERVED: Any | None = getattr(_placement_mod, "OBSERVED", None)
+
+
+def allocate(n_jobs: int, n_nodes: int, weights: list[float] | None = None) -> list[int]:
+    if _placement_mod is not None:
+        return [int(v) for v in _placement_mod.allocate(n_jobs, n_nodes, weights)]
+    if n_nodes <= 0 or n_jobs <= 0:
+        return [0] * max(n_nodes, 0)
+    return [n_jobs // n_nodes + (1 if i < n_jobs % n_nodes else 0) for i in range(n_nodes)]
+
+
+def deal(n_jobs: int, shares: list[int]) -> list[list[int]]:
+    if _placement_mod is not None:
+        return [[int(i) for i in bucket] for bucket in _placement_mod.deal(n_jobs, shares)]
+    count = len(shares)
+    out: list[list[int]] = [[] for _ in range(count)]
+    for i in range(min(n_jobs, sum(shares))):
+        out[i % count].append(i)
+    return out
+
 
 __all__ = ["Task", "Job", "JobResult", "Plan", "PlanStep", "Reconciliation"]
 
@@ -252,6 +285,7 @@ class Task:
         placement: str = "weighted",
         connect_retries: int = 2,
         retry_backoff: float = 0.25,
+        want_receipt: bool = False,
     ) -> None:
         self.jobs: list[Job] = []
         self.requirements = requirements or {}
@@ -260,7 +294,12 @@ class Task:
         #: Never applied once a request may have been delivered.
         self.connect_retries = max(0, connect_retries)
         #: Base of the exponential backoff between those re-sends, seconds.
-        self.retry_backoff = retry_backoff
+        self.retry_backoff = max(0.0, float(retry_backoff))
+        #: When True, sends ``X-Zakuro-Want-Receipt: 1`` on every batch so zc
+        #: attaches the hub-signed receipt in ``X-Zakuro-Receipt`` (ZC-0031).
+        #: Any ``X-Zakuro-Receipt`` header returned by a broker is still
+        #: collected even when this is False.
+        self.want_receipt = want_receipt
         #: ``"weighted"`` splits by observed throughput and falls back to an
         #: even split until there is something to observe; ``"even"`` pins the
         #: split regardless, for a reproducible plan.
@@ -273,8 +312,10 @@ class Task:
         #: costs nothing. See :mod:`zakuro.reconcile`.
         self.reconciliation = Reconciliation()
         self._plan: Plan | None = None
-        #: Guards `cost` and the charge list while nodes answer in parallel.
+        #: Guards `cost`, charges, and receipts while nodes answer in parallel.
         self._lock = threading.Lock()
+        #: Effective receipt-request flag for the active `run()` call.
+        self._request_receipt: bool = False
         #: Decision-log destination; ``None`` (the default) means no I/O at all.
         self._log_path: Path | None = None
         self._log_lock = threading.Lock()
@@ -294,6 +335,16 @@ class Task:
 
     def __len__(self) -> int:
         return len(self.jobs)
+
+    def receipts(self) -> list[Receipt]:
+        """Hub-signed job receipts collected from this Task's batch replies.
+
+        Receipts are read from ``X-Zakuro-Receipt`` reply headers at zero extra
+        HTTP requests, alongside :attr:`reconciliation` charges. Verify any
+        returned receipt offline with :func:`zakuro.verify_receipt`.
+        """
+        with self._lock:
+            return list(self.reconciliation.receipts)
 
     # -- decision log -------------------------------------------------------
 
@@ -447,7 +498,9 @@ class Task:
             for n in usable
         ]
         weights = (
-            None if self.placement == "even" else OBSERVED.weights([n.node_id for n in usable])
+            None
+            if self.placement == "even" or OBSERVED is None
+            else OBSERVED.weights([n.node_id for n in usable])
         )
         shares = allocate(len(self.jobs), len(steps), weights)
         for step, indices in zip(steps, deal(len(self.jobs), shares), strict=True):
@@ -469,6 +522,7 @@ class Task:
         nodes: Sequence[Any] | None = None,
         reconcile_every: float | None = None,
         reconcile: bool = False,
+        want_receipt: bool | None = None,
     ) -> list[JobResult]:
         """Dispatch the plan and collect results, in submission order.
 
@@ -504,6 +558,9 @@ class Task:
         results: list[JobResult | None] = [None] * len(self.jobs)
         self.cost = 0.0
         self.reconciliation = Reconciliation()
+        self._request_receipt = (
+            bool(want_receipt) if want_receipt is not None else (self.want_receipt or reconcile)
+        )
 
         endpoint = plan.steps[0].endpoint
         # The dashboard, not a broker. See `reconcile` above.
@@ -577,9 +634,12 @@ class Task:
 
         attempt = 0
         while True:
+            attempt_started = time.monotonic()
             try:
                 with httpx.Client(proxy=proxy_for(host), timeout=self.timeout) as client:
-                    return client.post(url, content=content, headers=headers)
+                    reply = client.post(url, content=content, headers=headers)
+                self._batch_local.attempt_elapsed = time.monotonic() - attempt_started
+                return reply
             except _NEVER_SENT:
                 if attempt >= self.connect_retries:
                     raise
@@ -610,13 +670,23 @@ class Task:
             headers["Authorization"] = f"Bearer {key}"
         if step.node_id == "zc":
             headers["X-Zakuro-Placement"] = "mesh"
+        if self._request_receipt:
+            headers[WANT_RECEIPT_HEADER] = "1"
 
+        self._batch_local.attempt_elapsed = None
         started = time.monotonic()
         try:
             reply = self._post_batch(
                 host, f"http://{step.endpoint}/execute/batch", _encode_request(entries), headers
             )
         except Exception as exc:
+            if not isinstance(exc, _NEVER_SENT):
+                # Bytes may have been delivered and charged: never retried, and
+                # flagged so callers reconcile before any manual retry (ZAK-0014).
+                with self._lock:
+                    self.reconciliation.ambiguous_batches.append(
+                        f"{step.node_name}: {type(exc).__name__}"
+                    )
             # One unreachable node must not lose the work every other node
             # already did. It used to: the exception escaped `run()` and took
             # the whole result set with it, including the batches that landed.
@@ -630,6 +700,10 @@ class Task:
 
         if reply.status_code != 200:
             detail = reply.text[:160].strip()
+            with self._lock:
+                self.reconciliation.ambiguous_batches.append(
+                    f"{step.node_name}: HTTP {reply.status_code}"
+                )
             for i in indices:
                 results[i] = JobResult(
                     index=i, ok=False, error=f"HTTP {reply.status_code}: {detail}"
@@ -640,6 +714,7 @@ class Task:
         # every one of these is read defensively and independently.
         cost = _as_float(reply.headers.get("X-Zakuro-Cost")) or 0.0
         placed = reply.headers.get("X-Zakuro-Placement") == "mesh"
+        charge_entries: list[Any] = []
         if placed:
             # zc placed it: one charge per node, from the node's own broker.
             try:
@@ -679,15 +754,51 @@ class Task:
                     node_id=step.node_id,
                 )
             ]
+        batch_receipts: list[Receipt] = []
+        raw_receipt = reply.headers.get(RECEIPT_HEADER)
+        if raw_receipt:
+            parsed_receipt = parse_receipt_header(
+                raw_receipt,
+                node_name=step.node_name,
+                node_id=step.node_id,
+                batch_id=reply.headers.get("X-Zakuro-Batch-Id", ""),
+            )
+            if parsed_receipt is not None:
+                batch_receipts.append(parsed_receipt)
+        if placed:
+            for entry in charge_entries:
+                if not isinstance(entry, dict):
+                    continue
+                embedded = entry.get("receipt")
+                if isinstance(embedded, (str, dict)):
+                    parsed_embedded = parse_receipt_header(
+                        embedded,
+                        node_name=str(entry.get("name") or step.node_name),
+                        node_id=str(entry.get("node") or step.node_id),
+                        batch_id=str(entry.get("batch_id") or ""),
+                    )
+                    if parsed_embedded is not None:
+                        batch_receipts.append(parsed_embedded)
+
         with self._lock:
             self.cost += cost
             self.reconciliation.charges.extend(charges)
+            if batch_receipts:
+                self.reconciliation.receipts.extend(batch_receipts)
         self._batch_local.outcome = (cost, charges)  # read by `_dispatch_logged`
 
         # Throughput is observed only where the SDK chose the node (a pinned
-        # split); an unpinned batch was placed by zc.
-        if step.node_id != "zc":
-            OBSERVED.record(step.node_id, len(indices), time.monotonic() - started)
+        # split); an unpinned batch was placed by zc. Only the attempt that
+        # answered is timed, excluding failed pre-connect attempts and backoff
+        # sleeps (ZAK-0014).
+        if step.node_id != "zc" and OBSERVED is not None:
+            attempt_elapsed = getattr(self._batch_local, "attempt_elapsed", None)
+            elapsed = (
+                attempt_elapsed
+                if isinstance(attempt_elapsed, float)
+                else (time.monotonic() - started)
+            )
+            OBSERVED.record(step.node_id, len(indices), elapsed)
 
         for job_id, ok, body in _decode_results(reply.content):
             if not (0 <= job_id < len(self.jobs)):

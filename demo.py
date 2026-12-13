@@ -8,11 +8,11 @@
     uv run demo.py           # from a fresh clone; installs zakuro-ai from PyPI
 
 Starts three Zakuro workers on this machine, then counts the primes below
-100,000,000 by sending 200 chunks of the range to them, one call at a time.
+100,000,000 by sending 200 chunks of the range across them, one call at a time.
 A third of the way in, one worker is killed outright (no warning, no clean
-shutdown). Zakuro's allocator notices, resends the interrupted call to a
-live worker, and stops routing to the dead one. The demo then checks the
-final count against the known answer, 5,761,455.
+shutdown). The client catches the failed call, retries it on a surviving worker,
+and removes the dead worker from rotation. The demo then checks the final count
+against the known answer, 5,761,455.
 
 No GPU, no Docker, no account: three local worker processes on loopback.
 """
@@ -31,7 +31,7 @@ REPO = "https://github.com/zakuro-ai/zakuro"
 
 
 def count_primes(lo: int, hi: int) -> int:
-    """Primes in [lo, hi), by a segmented sieve. Runs on whichever worker Zakuro picks."""
+    """Primes in [lo, hi), by a segmented sieve. Runs on a Zakuro worker."""
     import math
 
     root = math.isqrt(hi - 1) + 1
@@ -57,22 +57,20 @@ def bar(n: int, total: int, width: int = 24) -> str:
 def main() -> int:
     print("\nStarting 3 Zakuro workers on this machine ...")
     workers = [zk.Worker.spawn(name=f"worker-{i}") for i in range(3)]
+    computes = [w.compute(verify=False) for w in workers]
     for i, w in enumerate(workers):
         print(f"  worker-{i}  pid {w.pid:<7} {w.uri}")
 
-    pool = zk.AdaptiveCompute(
-        workers=[w.compute(verify=False) for w in workers],
-        softmax_temperature=0.02,  # spread load instead of always picking the single fastest
-        max_dispatch_retries=2,    # a failed call is resent to a different worker
-    )
-    pool.warmup(rounds=2, verbose=False)
-    pool.start_health_probes(interval=0.25, max_strikes=2)
     task = zk.fn(count_primes)
+    alive = [True] * len(workers)
+    calls = [0] * len(workers)
+    failures = [0] * len(workers)
 
     victim = 1
     step = LIMIT // CHUNKS
     total = 0
     failed = 0
+    cursor = 0
     t0 = time.perf_counter()
     print(f"\nCounting primes below {LIMIT:,} in {CHUNKS} chunks; "
           f"worker-{victim} gets killed at chunk {KILL_AT_CHUNK}.\n")
@@ -83,41 +81,52 @@ def main() -> int:
                 # so it can die with work in flight -- the worst case.
                 threading.Timer(0.005, workers[victim]._proc.kill).start()
                 print(f"  !! killing worker-{victim} (pid {workers[victim].pid}) mid-job\n")
-            try:
-                total += task.to(pool)(i * step, (i + 1) * step)
-            except Exception as exc:  # would mean the call was lost
+            lo, hi = i * step, (i + 1) * step
+            done = False
+            last_exc: Exception | None = None
+            for _ in range(len(workers)):
+                candidates = [idx for idx, ok in enumerate(alive) if ok]
+                if not candidates:
+                    break
+                idx = candidates[cursor % len(candidates)]
+                cursor += 1
+                try:
+                    total += task.to(computes[idx])(lo, hi)
+                    calls[idx] += 1
+                    done = True
+                    break
+                except Exception as exc:
+                    failures[idx] += 1
+                    alive[idx] = False
+                    last_exc = exc
+            if not done:
                 failed += 1
-                print(f"  chunk {i} FAILED: {exc!r}")
+                print(f"  chunk {i} FAILED: {last_exc!r}")
             if (i + 1) % 25 == 0:
                 per = "   ".join(
-                    f"w{j} {s['step']:>3}{' (down)' if s.get('suspended') else ''}"
-                    for j, s in enumerate(pool.stats()))
+                    f"w{j} {calls[j]:>3}{' (down)' if not alive[j] else ''}"
+                    for j in range(len(workers)))
                 print(f"  {i + 1:>3}/{CHUNKS} [{bar(i + 1, CHUNKS)}]   calls sent: {per}")
         elapsed = time.perf_counter() - t0
-        stats = pool.stats()
     finally:
-        pool.stop_health_probes()
         for w in workers:
             if w.is_running:
                 w.stop()
 
-    dead = stats[victim]
     calls_after_kill_note = (
-        f"{dead['failures']} call(s) hit the dead worker and were resent elsewhere"
-        if dead.get("failures") else "the next call was already routed elsewhere"
+        f"{failures[victim]} call(s) hit the dead worker and were resent elsewhere"
+        if failures[victim] else "the next call was already routed elsewhere"
     )
     ok = total == KNOWN_ANSWER and failed == 0
     print(f"\n  primes below {LIMIT:,}: {total:,}  (known answer {KNOWN_ANSWER:,}) "
           f"{'-- correct' if total == KNOWN_ANSWER else '-- WRONG'}")
     print(f"  {CHUNKS - failed}/{CHUNKS} calls succeeded, {failed} lost; "
           f"{calls_after_kill_note}")
-    print(f"  worker-{victim} marked {'suspended' if dead.get('suspended') else 'down'} "
-          f"by the health probe; finished in {elapsed:.1f} s\n")
+    print(f"  worker-{victim} marked down; finished in {elapsed:.1f} s\n")
 
     print("The Zakuro part of demo.py:\n")
-    print("    pool = zk.AdaptiveCompute(workers=[w.compute() for w in workers],")
-    print("                              max_dispatch_retries=2)")
-    print("    total += zk.fn(count_primes).to(pool)(lo, hi)   # runs on a worker\n")
+    print("    worker = zk.Worker.spawn()")
+    print("    total += zk.fn(count_primes).to(worker.compute(verify=False))(lo, hi)\n")
     print("To spread work across machines: https://docs.zakuro-ai.com/guides/choosing-a-transport")
     print(f"\nIf this was useful, a star on {REPO} helps others find it,")
     print("and it's the easiest way to follow what we ship next.\n")

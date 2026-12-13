@@ -26,6 +26,10 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from zakuro.receipts import Receipt
 
 __all__ = ["Charge", "Reconciliation", "BalancePoller", "dashboard_balance", "settled_balance"]
 
@@ -66,6 +70,18 @@ class Reconciliation:
     #: `(at, balance)` readings taken during the run, when `reconcile_every`
     #: asked for them. Empty otherwise, which is the normal case.
     samples: list[tuple[float, float]] = field(default_factory=list)
+    #: Hub-signed job receipts collected from ``X-Zakuro-Receipt`` reply
+    #: headers at zero extra HTTP requests (ZC-0026 / ZC-0031).
+    receipts: list[Receipt] = field(default_factory=list)
+    #: Batches that failed after request bytes may have reached the broker
+    #: (read/write timeout, protocol error, or non-200 HTTP status). Never
+    #: auto-retried (ZAK-0014): reconcile before retrying to avoid double-charge.
+    ambiguous_batches: list[str] = field(default_factory=list)
+
+    @property
+    def needs_reconciliation(self) -> bool:
+        """True when a possibly-charged failure happened without an authoritative check."""
+        return bool(self.ambiguous_batches) and self.authoritative is None
 
     @property
     def charged(self) -> float:
@@ -173,6 +189,7 @@ class Reconciliation:
             f"{self.jobs} job(s) over {len(self.charges)} node batch(es): "
             f"charged ¥{self.charged:.6f}"
         )
+        suffix = f"; {len(self.receipts)} receipt(s)" if self.receipts else ""
         drift, observed = self.drift, self.observed
         if drift is None or observed is None:
             spread = self.balance_spread
@@ -180,17 +197,17 @@ class Reconciliation:
                 return (
                     f"{head}; spanned {len(self.views)} brokers whose balances differ by "
                     f"¥{spread:.6f}, so they cannot be compared — "
-                    f"use run(reconcile=True) for an authoritative reading"
+                    f"use run(reconcile=True) for an authoritative reading{suffix}"
                 )
-            return f"{head}; balance not reported, nothing to reconcile against"
+            return f"{head}; balance not reported, nothing to reconcile against{suffix}"
         if abs(drift) <= _EPSILON:
-            return f"{head}, balance moved {observed:.6f} — agrees"
+            return f"{head}, balance moved {observed:.6f} — agrees{suffix}"
         why = (
             "account lost more than was charged"
             if drift > 0
             else "brokers claim more than actually left the account"
         )
-        return f"{head}, balance moved {observed:.6f} — DRIFT ¥{drift:+.6f} ({why})"
+        return f"{head}, balance moved {observed:.6f} — DRIFT ¥{drift:+.6f} ({why}){suffix}"
 
 
 class BalancePoller:

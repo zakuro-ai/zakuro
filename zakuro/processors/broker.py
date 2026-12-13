@@ -12,6 +12,7 @@ from zakuro.processors.base import Processor, ProcessorConfig
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
+    from zakuro.receipts import Receipt
 
 
 #: What to ask for when a `Compute` names no memory, which is the default.
@@ -116,6 +117,7 @@ class BrokerProcessor(Processor):
         self._user_id: str | None = None
         self.last_cost: float = 0.0
         self.last_balance: float = 0.0
+        self.last_receipt: Receipt | None = None
 
     @classmethod
     def is_available(cls) -> bool:
@@ -301,21 +303,27 @@ class BrokerProcessor(Processor):
 
         # Build requirements header from compute spec + processor_options overrides
         requirements = self._requirements()
+        opts = self._compute.processor_options or {}
+        req_headers = {
+            "Content-Type": "application/octet-stream",
+            "X-Zakuro-Requirements": json.dumps(requirements),
+        }
+        if opts.get("want_receipt"):
+            from zakuro.receipts import WANT_RECEIPT_HEADER
+
+            req_headers[WANT_RECEIPT_HEADER] = "1"
 
         # Execute via broker (auth headers are set on the client)
         response = self._client.post(
             "/execute",
             content=payload,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "X-Zakuro-Requirements": json.dumps(requirements),
-            },
+            headers=req_headers,
         )
 
         # Check for errors (the broker's own message wins over a generic one)
         _raise_for_broker_error(response)
 
-        # Extract cost info from headers
+        # Extract cost info and optional signed receipt from reply headers
         cost = response.headers.get("X-Zakuro-Cost", "0")
         remaining = response.headers.get("X-Zakuro-Balance", "0")
         try:
@@ -326,6 +334,15 @@ class BrokerProcessor(Processor):
             self.last_balance = float(remaining)
         except (ValueError, TypeError):
             self.last_balance = 0.0
+
+        from zakuro.receipts import RECEIPT_HEADER, parse_receipt_header
+
+        raw_receipt = response.headers.get(RECEIPT_HEADER)
+        self.last_receipt = (
+            parse_receipt_header(raw_receipt, node_name=self._config.host or "")
+            if raw_receipt
+            else None
+        )
 
         # Deserialize result
         result = load_reply(response.content)

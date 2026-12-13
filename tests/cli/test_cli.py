@@ -2,9 +2,8 @@
 
 Ported from the public package (zakuro-ai/zakuro tests/cli/test_cli.py) so the
 0.2.24 CLI contract (``from zakuro.cli import main``) stays covered here. Local
-changes: the config tests isolate ``~/.zakuro/config.yaml`` and expect this
-repo's ``Config().default_host`` (``localhost``, ZAK-0017) rather than the
-retired dashboard host.
+changes: the config tests isolate ``~/.zakuro/config.yaml`` and expect
+``Config().default_host`` (``localhost``, ZAK-0017).
 """
 
 from __future__ import annotations
@@ -15,8 +14,8 @@ from pathlib import Path
 import pytest
 
 import zakuro as zk
-from zakuro.adaptive import replay_decisions
 from zakuro.cli import main
+from zakuro.decision_replay import replay_decisions
 
 
 @zk.fn
@@ -103,6 +102,10 @@ class TestReplayDecisions:
         with pytest.raises(FileNotFoundError):
             replay_decisions(tmp_path / "nope.jsonl")
 
+    @pytest.mark.skipif(
+        not hasattr(zk, "AdaptiveCompute"),
+        reason="AdaptiveCompute is proprietary and excluded from public builds",
+    )
     def test_roundtrip_from_real_dispatch(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("ZAKURO_STANDALONE", "force")
         ac = zk.AdaptiveCompute(workers=[zk.Compute()])
@@ -130,8 +133,9 @@ class TestCLI:
     def test_config_get_single_key(self, capsys) -> None:
         from zakuro.config import Config
 
+        assert Config().default_host == "localhost"
         assert main(["config", "get", "default_host"]) == 0
-        assert capsys.readouterr().out.strip() == Config().default_host
+        assert capsys.readouterr().out.strip() == "localhost"
 
     def test_main_module_is_callable_and_importable(self) -> None:
         """``zakuro.cli:main`` (public entry point) and ``zakuro.cli.main:main`` both work."""

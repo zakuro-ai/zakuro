@@ -57,12 +57,10 @@ class Fn(Generic[R]):
             # Local execution
             return self._func(*args, **kwargs)
 
-        # AdaptiveCompute handles its own dispatch (pick a worker, time it,
-        # record stats). It calls _execute_single_compute on us after
-        # re-pointing ``self._compute`` at the chosen worker.
-        from zakuro.adaptive import AdaptiveCompute
-
-        if isinstance(self._compute, AdaptiveCompute):
+        # Multi-worker dispatchers (e.g. private AdaptiveCompute) expose a
+        # ``dispatch(fn, args, kwargs)`` hook. Duck-typed so public builds do
+        # not depend on the private adaptive module.
+        if callable(getattr(self._compute, "dispatch", None)):
             return cast(R, self._compute.dispatch(self, args, kwargs))
 
         # Remote execution with a single Compute target.

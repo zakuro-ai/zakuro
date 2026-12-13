@@ -2,7 +2,7 @@
   <img alt="Zakuro" src="imgs/zakuro-banner.png">
 </p>
 
-<h3 align="center">Run Python functions on a pool of workers that routes around slow and dead machines.</h3>
+<h3 align="center">Run Python functions on local or remote Zakuro workers with zero boilerplate.</h3>
 
 <p align="center">
   <a href="https://pypi.org/project/zakuro-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/zakuro-ai?color=blue"></a>
@@ -19,7 +19,7 @@
 
 ---
 
-Decorate a function, hand Zakuro a pool of workers, and each call goes to the worker that should finish it soonest. Zakuro learns from every call, resends a call when its worker dies, and stops sending work to machines that are slow or gone. Your code doesn't change.
+Decorate a function, point Zakuro at local worker processes or mesh nodes, and dispatch calls or batched `Task`s over HTTP or QUIC. Your function code doesn't change.
 
 ## Try it in one command
 
@@ -40,8 +40,8 @@ uv run demo.py
   200/200 [########################]   calls sent: w0 103   w1  37 (down)   w2 100
 
   primes below 100,000,000: 5,761,455  (known answer 5,761,455) -- correct
-  200/200 calls succeeded, 0 lost; 10 call(s) hit the dead worker and were resent elsewhere
-  worker-1 marked suspended by the health probe; finished in 3.1 s
+  200/200 calls succeeded, 0 lost; 1 call(s) hit the dead worker and were resent elsewhere
+  worker-1 marked down; finished in 3.1 s
 ```
 
 No GPU, no Docker, no account.
@@ -59,10 +59,9 @@ import zakuro as zk
 def square(x: int) -> int:
     return x * x
 
-workers = [zk.Worker.spawn() for _ in range(3)]          # three workers on this machine
-pool = zk.AdaptiveCompute(workers=[w.compute(verify=False) for w in workers],
-                          max_dispatch_retries=2)        # a failed call is resent to another worker
-print(square.to(pool)(7))                                # → 49, on whichever worker is fastest
+worker = zk.Worker.spawn()                               # start a worker on this machine
+print(square.to(worker.compute(verify=False))(7))        # → 49, executed on the worker
+worker.stop()
 ```
 
 To run across machines, install `zc`, the Zakuro broker and CLI, from crates.io (the crate is `zc2`; it installs the `zc` command). It needs a Rust toolchain ([rustup.rs](https://rustup.rs)) and a C compiler/linker (`build-essential` on Debian/Ubuntu, Xcode Command Line Tools on macOS):

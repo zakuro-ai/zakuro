@@ -14,28 +14,31 @@ Example:
     >>> result = remote_fn()  # Runs on Zakuro cluster
 """
 
-__version__ = "0.2.30"
+__version__ = "0.2.31"
 __build__ = "2026-10-04T00:00:00+0000"
+
+import importlib as _importlib
+from typing import Any as _Any
 
 # Stable subset — see `docs/stability.md`. `zakuro.public` is the preferred
 # import for applications that want a stability guarantee.
 from zakuro import public as public  # noqa: F401
-from zakuro.adaptive import AdaptiveCompute, DecisionReplay, replay_decisions
 from zakuro.compute import Compute
 from zakuro.config import Config
 from zakuro.dataset import Dataset, dataset
+from zakuro.decision_replay import DecisionReplay, replay_decisions
 from zakuro.fn import Fn, cls, fn
 from zakuro.mesh import NodeInfo, nodes, resolve_node
 from zakuro.model import ChatResult, Model, TranscriptResult, model
 from zakuro.processors.broker import BrokerError
 from zakuro.processors.registry import available_processors
+from zakuro.receipts import Receipt, ReceiptVerification, verify_receipt
 from zakuro.reconcile import Charge, Reconciliation
 from zakuro.standalone import detect_backend, is_standalone
 from zakuro.task import Job, JobResult, Plan, PlanStep, Task
 from zakuro.worker.runner import Worker
 
 __all__ = [
-    "AdaptiveCompute",
     "DecisionReplay",
     "replay_decisions",
     "BrokerError",
@@ -47,6 +50,9 @@ __all__ = [
     "dataset",
     "nodes",
     "Task",
+    "Receipt",
+    "ReceiptVerification",
+    "verify_receipt",
     "Reconciliation",
     "Charge",
     "Job",
@@ -66,3 +72,12 @@ __all__ = [
     "Worker",
     "__version__",
 ]
+
+# Proprietary multi-worker adaptive allocator (internal builds backed by zak-core-rs).
+AdaptiveCompute: _Any
+try:
+    AdaptiveCompute = _importlib.import_module("zakuro.adaptive").AdaptiveCompute
+except ImportError:
+    pass
+else:
+    __all__.insert(0, "AdaptiveCompute")

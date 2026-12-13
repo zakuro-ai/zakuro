@@ -31,7 +31,7 @@ def run(args: argparse.Namespace) -> int:
 
 def _print_json(path: Path) -> int:
     """Machine-readable summary, in the shape the public 0.2.24 CLI emitted."""
-    from zakuro.adaptive import replay_decisions
+    from zakuro.decision_replay import replay_decisions
 
     replay = replay_decisions(path)
     payload: dict[str, Any] = {
