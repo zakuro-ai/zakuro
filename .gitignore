@@ -43,7 +43,7 @@ htmlcov/
 .env.local
 
 # Misc
-notebooks/
+.ipynb_checkpoints/
 etc/
 wal.jsonl
 .env.production
