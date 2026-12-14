@@ -14,7 +14,7 @@ Example:
     >>> result = remote_fn()  # Runs on Zakuro cluster
 """
 
-__version__ = "0.2.31"
+__version__ = "0.2.32"
 __build__ = "2026-10-04T00:00:00+0000"
 
 import importlib as _importlib

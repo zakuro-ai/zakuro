@@ -69,7 +69,13 @@ from zakuro.reconcile import (
 
 _placement_mod: Any | None
 try:
-    _placement_mod = importlib.import_module("zakuro.placement")
+    import importlib.util as _importlib_util
+
+    _placement_mod = (
+        importlib.import_module("zakuro.placement")
+        if _importlib_util.find_spec("zak_core_rs") is not None
+        else None
+    )
 except ImportError:
     _placement_mod = None
 
@@ -243,6 +249,37 @@ def _decode_results(body: bytes) -> list[tuple[int, bool, bytes]]:
         out.append((job_id, status == 0, bytes(payload)))
         at += header + length
     return out
+
+
+def _coerce_target(target: Any) -> tuple[str, str, str] | tuple[None, str, str]:
+    """Normalize a ``NodeInfo``, ``Worker``, or ``Compute`` target for ``Task.plan``.
+
+    Returns ``(node_id, name, endpoint)`` for a usable target, or
+    ``(None, label, reason)`` if the target should be skipped.
+    """
+    # Direct Worker handle (e.g. from ``zk.Worker.spawn()``)
+    if hasattr(target, "transport") and hasattr(target, "host") and hasattr(target, "port"):
+        name = str(getattr(target, "name", f"{target.host}:{target.port}"))
+        if target.transport != "http":
+            return (None, name, f"ZKB1 batch requires http transport (got {target.transport!r})")
+        return (f"worker:{name}", name, f"{target.host}:{target.port}")
+
+    # Direct Compute handle (e.g. ``zk.Compute(uri="zakuro://host:3960")``)
+    if hasattr(target, "endpoint") and hasattr(target, "cpus") and not hasattr(target, "node_id"):
+        uri = str(getattr(target, "uri", None) or target.endpoint)
+        host = getattr(target, "host", None)
+        port = getattr(target, "port", None)
+        if uri.startswith("quic://"):
+            return (None, uri, "ZKB1 batch requires http/zakuro/zc transport")
+        if host and port:
+            endpoint = f"{host}:{port}"
+            return (f"compute:{endpoint}", endpoint, endpoint)
+        return (None, uri, "no host:port configured on Compute target")
+
+    # Mesh NodeInfo (default)
+    if not getattr(target, "workers", None):
+        return (None, str(getattr(target, "name", target)), "no workers of its own")
+    return (str(target.node_id), str(target.name), str(target.endpoint))
 
 
 def _as_float(raw: Any) -> float | None:
@@ -473,12 +510,14 @@ class Task:
         from zakuro.mesh import nodes as discover
 
         candidates = list(nodes) if nodes is not None else discover()
-        usable, skipped = [], []
+        usable: list[tuple[str, str, str]] = []
+        skipped: list[tuple[str, str]] = []
         for n in candidates:
-            if not getattr(n, "workers", None):
-                skipped.append((n.name, "no workers of its own"))
+            node_id, name, endpoint_or_reason = _coerce_target(n)
+            if node_id is None:
+                skipped.append((name, endpoint_or_reason))
             else:
-                usable.append(n)
+                usable.append((node_id, name, endpoint_or_reason))
 
         if not usable:
             self._plan = Plan(steps=[], total_jobs=len(self.jobs), round_trips=0, skipped=skipped)
@@ -494,13 +533,13 @@ class Task:
         # Still a purely local decision. The moment planning asks the mesh
         # anything, the round trips it saves are the round trips it spends.
         steps = [
-            PlanStep(node_id=n.node_id, node_name=n.name, endpoint=n.endpoint, job_indices=[])
-            for n in usable
+            PlanStep(node_id=nid, node_name=name, endpoint=endpoint, job_indices=[])
+            for nid, name, endpoint in usable
         ]
         weights = (
             None
             if self.placement == "even" or OBSERVED is None
-            else OBSERVED.weights([n.node_id for n in usable])
+            else OBSERVED.weights([nid for nid, _name, _ep in usable])
         )
         shares = allocate(len(self.jobs), len(steps), weights)
         for step, indices in zip(steps, deal(len(self.jobs), shares), strict=True):
@@ -631,12 +670,17 @@ class Task:
         import httpx
 
         from zakuro.mesh import proxy_for
+        from zakuro.processors._http_pool import _get_default_ssl_context
 
         attempt = 0
         while True:
             attempt_started = time.monotonic()
             try:
-                with httpx.Client(proxy=proxy_for(host), timeout=self.timeout) as client:
+                with httpx.Client(
+                    proxy=proxy_for(host),
+                    timeout=self.timeout,
+                    verify=_get_default_ssl_context(),
+                ) as client:
                     reply = client.post(url, content=content, headers=headers)
                 self._batch_local.attempt_elapsed = time.monotonic() - attempt_started
                 return reply
@@ -651,14 +695,23 @@ class Task:
     def _dispatch(
         self, step: PlanStep, indices: list[int], results: list[JobResult | None]
     ) -> None:
-
         from zakuro.mesh import api_key
+        from zakuro.processors._payload import build_execute_payload
 
+        # Pickle each distinct callable once per batch and embed it via
+        # PrepickledFunction so workers with ZAKURO_FN_CACHE=1 hit their cache
+        # across every job in the batch (and client encoding is ~5-10x faster).
+        fn_cache: dict[int, bytes] = {}
         entries = []
         for i in indices:
             job = self.jobs[i]
             per_job = json.dumps(job.requirements).encode() if job.requirements else b""
-            entries.append((i, per_job, job.payload()))
+            fn_id = id(job.func)
+            func_bytes = fn_cache.get(fn_id)
+            if func_bytes is None:
+                func_bytes = cloudpickle.dumps(job.func)
+                fn_cache[fn_id] = func_bytes
+            entries.append((i, per_job, build_execute_payload(func_bytes, job.args, job.kwargs)))
 
         host = step.endpoint.split(":")[0]
         headers = {

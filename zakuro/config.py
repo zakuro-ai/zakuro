@@ -3,12 +3,38 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+# Stat-validated cache for parsed YAML config files so repeated Config.load()
+# calls on the RPC hot path do not re-parse YAML from disk on every request.
+_yaml_cache_lock = threading.Lock()
+_yaml_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
+def _load_yaml_cached(path: Path) -> dict[str, Any]:
+    """Load a YAML config file, reusing the parsed dict while mtime+size match."""
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    with _yaml_cache_lock:
+        cached = _yaml_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        data = {}
+    with _yaml_cache_lock:
+        _yaml_cache[key] = (st.st_mtime_ns, st.st_size, data)
+    return data
 
 
 @dataclass
@@ -61,8 +87,8 @@ class Config:
             Path("./zakuro.yaml"),
         ]:
             if path.exists():
-                with open(path) as f:
-                    data = yaml.safe_load(f) or {}
+                data = _load_yaml_cached(path)
+                if data:
                     config = cls._merge(config, data)
 
         # Override with environment variables (highest priority)

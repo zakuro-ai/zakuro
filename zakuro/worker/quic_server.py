@@ -82,7 +82,11 @@ def _execute_payload(payload: bytes) -> tuple[int, bytes]:
     except EnvelopeRejectedError:
         return STAT_PROTOCOL_ERROR, b"unauthorized: invalid or unsigned envelope"
     try:
-        data = cloudpickle.loads(payload)
+        # Functions load through zakuro.worker.fncache (off unless
+        # ZAKURO_FN_CACHE=1), matching the HTTP worker hot path.
+        from zakuro.worker.fncache import loads_payload
+
+        data = loads_payload(payload)
     except Exception as exc:
         return STAT_PROTOCOL_ERROR, f"malformed cloudpickle: {exc!r}".encode()
     if not isinstance(data, dict):

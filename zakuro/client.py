@@ -47,6 +47,7 @@ class ZakuroClient:
         self._compute = compute
         self._config = config
         self._client: httpx.Client | None = None
+        self._pooled_client: httpx.Client | None = None
 
     @property
     def config(self) -> Config:
@@ -59,31 +60,49 @@ class ZakuroClient:
 
     @property
     def client(self) -> httpx.Client:
-        """Lazy-initialize HTTP client."""
+        """Lazy-initialize HTTP client (reusing the per-thread keep-alive pool)."""
         if self._client is None:
-            from zakuro.client_tls import client_ssl_context
-            from zakuro.mesh import proxy_for
+            import os
 
-            # Opt-in mTLS (ZAKURO_CLIENT_CERT_DIR); None keeps httpx defaults.
-            ssl_ctx = client_ssl_context()
-            verify_kw: dict[str, Any] = {} if ssl_ctx is None else {"verify": ssl_ctx}
-            self._client = httpx.Client(
-                base_url=self._compute.endpoint,
-                # A mesh address is reachable only through the sidecar's
-                # CONNECT proxy; loopback must not go through it. Without this
-                # a class instantiated on a mesh node timed out on connect,
-                # while the same node worked fine for `@zk.fn` (which goes
-                # through BrokerProcessor, where the proxy was already wired).
-                proxy=proxy_for(str(self._compute.host or "")),
-                timeout=httpx.Timeout(
-                    connect=10.0,
-                    read=300.0,  # 5 min for long computations
-                    write=60.0,
-                    pool=10.0,
-                ),
-                headers=self._auth_headers(),
-                **verify_kw,
+            from zakuro.client_tls import build_client_ssl_context, load_client_tls
+            from zakuro.mesh import proxy_for
+            from zakuro.processors._http_pool import shared_client, shared_client_with_tls
+
+            # Opt-in mTLS (ZAKURO_CLIENT_CERT_DIR); otherwise reuse the pooled
+            # default SSLContext so direct worker calls do not open and tear down
+            # a fresh TCP connection + CA bundle parse on every RPC.
+            material = load_client_tls()
+            timeout = httpx.Timeout(
+                connect=10.0,
+                read=300.0,  # 5 min for long computations
+                write=60.0,
+                pool=10.0,
             )
+            proxy = proxy_for(str(self._compute.host or ""))
+            if material is not None:
+                cert_dir = os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None
+                pooled = shared_client_with_tls(
+                    self._compute.endpoint,
+                    self._auth_headers(),
+                    proxy,
+                    timeout,
+                    verify_key=cert_dir,
+                    ssl_context=build_client_ssl_context(*material),
+                )
+            else:
+                pooled = shared_client(
+                    self._compute.endpoint,
+                    self._auth_headers(),
+                    # A mesh address is reachable only through the sidecar's
+                    # CONNECT proxy; loopback must not go through it. Without this
+                    # a class instantiated on a mesh node timed out on connect,
+                    # while the same node worked fine for `@zk.fn` (which goes
+                    # through BrokerProcessor, where the proxy was already wired).
+                    proxy,
+                    timeout,
+                )
+            self._client = pooled
+            self._pooled_client = pooled
         return self._client
 
     def _auth_headers(self) -> dict[str, str]:
@@ -162,10 +181,12 @@ class ZakuroClient:
         return cast("dict[Any, Any]", response.json())
 
     def close(self) -> None:
-        """Close HTTP client."""
+        """Release HTTP client (closing only unpooled / caller-injected clients)."""
         if self._client is not None:
-            self._client.close()
+            if self._client is not self._pooled_client:
+                self._client.close()
             self._client = None
+            self._pooled_client = None
 
     def __enter__(self) -> ZakuroClient:
         return self

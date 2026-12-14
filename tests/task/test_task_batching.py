@@ -163,3 +163,19 @@ class TestRunning:
         sent = cloudpickle.loads(task.jobs[0].payload())
         assert sent["args"] == (21,)
         assert sent["func"](21) == 42
+
+    def test_task_runs_zkb1_batch_directly_on_spawned_http_workers(self):
+        """Task.run(nodes=workers) executes ZKB1 batches directly on zakuro-worker."""
+        workers = [zk.Worker.spawn(name=f"batch-w{i}", transport="http") for i in range(2)]
+        try:
+            task = zk.Task()
+            for i in range(40):
+                task.add(double, i)
+            plan = task.plan(workers)
+            assert plan.round_trips == 2
+            results = task.run(workers)
+            assert all(r.ok for r in results)
+            assert [r.value for r in results] == [i * 2 for i in range(40)]
+        finally:
+            for w in workers:
+                w.stop()

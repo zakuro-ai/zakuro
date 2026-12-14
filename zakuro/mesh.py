@@ -75,6 +75,7 @@ _cache: tuple[float, list[NodeInfo]] | None = None
 
 
 _account_id: str | None = None
+_cred_cache: dict[str, tuple[int, int, str | None]] = {}
 
 
 def _home() -> Path:
@@ -93,14 +94,26 @@ def api_key() -> str | None:
         value = os.environ.get(var)
         if value and value.strip():
             return value.strip()
+    cred_path = _home() / "credentials"
     try:
-        for line in (_home() / "credentials").read_text().splitlines():
+        st = cred_path.stat()
+    except OSError:
+        return None
+    cache_key = str(cred_path)
+    cached = _cred_cache.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    found: str | None = None
+    try:
+        for line in cred_path.read_text().splitlines():
             m = re.match(r'\s*api_key\s*[:=]\s*"?([^"\s]+)', line)
             if m:
-                return m.group(1)
+                found = m.group(1)
+                break
     except OSError:
-        pass
-    return None
+        return None
+    _cred_cache[cache_key] = (st.st_mtime_ns, st.st_size, found)
+    return found
 
 
 def api_url() -> str | None:

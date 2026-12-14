@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import cloudpickle
-
 from zakuro.errors import load_reply, mark_remote
+from zakuro.processors._payload import build_execute_payload
 from zakuro.processors.base import Processor, ProcessorConfig
 
 if TYPE_CHECKING:
@@ -114,17 +113,10 @@ class HttpProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
-        # Deserialize function to repackage with args
-        func = cloudpickle.loads(func_bytes)
-
-        # Serialize function and arguments together
-        payload = cloudpickle.dumps(
-            {
-                "func": func,
-                "args": args,
-                "kwargs": kwargs,
-            }
-        )
+        # Carry the already-pickled function bytes without unpickling and
+        # re-pickling on the client, matching BrokerProcessor and enabling
+        # worker-side ZAKURO_FN_CACHE=1 hits.
+        payload = build_execute_payload(func_bytes, args, kwargs)
 
         # Execute via HTTP client
         result_bytes = self._client.execute(payload)

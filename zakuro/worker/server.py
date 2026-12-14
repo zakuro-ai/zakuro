@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import struct
 import time
 from typing import Any
 
@@ -418,9 +419,88 @@ async def _execute_response(request: Request) -> Response:
         )
 
 
+_ZKB1_MAGIC = b"ZKB1"
+_ZKB1_MAX_TASKS = 10_000
+
+
+def _decode_zkb1_batch(body: bytes) -> list[tuple[int, bytes]]:
+    """Decode a ``ZKB1`` batch request frame into ``[(job_id, payload_bytes), ...]``.
+
+    Matches ``zakuro.task._encode_request`` and ``zc``'s ``POST /execute/batch``
+    framing byte for byte. Raises ``HTTPException(400)`` on malformed frames.
+    """
+    if len(body) < 8 or body[:4] != _ZKB1_MAGIC:
+        raise HTTPException(status_code=400, detail="Invalid ZKB1 batch header")
+    (count,) = struct.unpack_from("<I", body, 4)
+    if count > _ZKB1_MAX_TASKS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"ZKB1 batch has {count} jobs, maximum is {_ZKB1_MAX_TASKS}",
+        )
+    jobs: list[tuple[int, bytes]] = []
+    off = 8
+    total = len(body)
+    for _ in range(count):
+        if off + 8 > total:
+            raise HTTPException(status_code=400, detail="Truncated ZKB1 job header")
+        job_id, req_len = struct.unpack_from("<II", body, off)
+        off += 8 + req_len
+        if off + 4 > total:
+            raise HTTPException(status_code=400, detail="Truncated ZKB1 payload length")
+        (payload_len,) = struct.unpack_from("<I", body, off)
+        off += 4
+        if off + payload_len > total:
+            raise HTTPException(status_code=400, detail="Truncated ZKB1 job payload")
+        jobs.append((job_id, body[off : off + payload_len]))
+        off += payload_len
+    return jobs
+
+
+@app.post("/execute/batch", dependencies=[Depends(_REQUIRE_EXEC)])
+async def execute_batch(request: Request) -> Response:
+    """Execute a ``ZKB1`` binary batch of serialized functions.
+
+    Wire-compatible with ``zc``'s ``POST /execute/batch`` and ``zakuro.Task``
+    so direct workers can run batched tasks in a single HTTP round trip.
+    """
+    return await _execute_batch_response(request)
+
+
+async def _execute_batch_response(request: Request) -> Response:
+    """The work of ``POST /execute/batch``, once the caller is authorized."""
+    if executor is None:
+        raise HTTPException(status_code=503, detail="Worker not ready")
+
+    body = await _read_capped_body(request)
+    jobs = _decode_zkb1_batch(body)
+    if not jobs:
+        return Response(content=b"", media_type="application/octet-stream")
+
+    pool = executor
+
+    async def _run_one(job_id: int, raw_payload: bytes) -> tuple[int, int, bytes]:
+        try:
+            payload, _envelope = unwrap_payload(raw_payload)
+        except EnvelopeRejectedError:
+            return (job_id, 1, b"unauthorized: invalid or unsigned envelope")
+        try:
+            result_bytes = await pool.run(execute_function, payload)
+            return (job_id, 0, result_bytes)
+        except Exception as exc:
+            return (job_id, 0, cloudpickle.dumps(exc))
+
+    completed = await asyncio.gather(*(_run_one(jid, raw) for jid, raw in jobs))
+    out = bytearray()
+    for job_id, status, data in completed:
+        out += struct.pack("<IBI", job_id, status, len(data))
+        out += data
+    return Response(content=bytes(out), media_type="application/octet-stream")
+
+
 class _ExecuteFastPath:
-    """Serve ``POST /execute`` past FastAPI's routing, dependency solving and
-    middleware stack; every other request goes to the app.
+    """Serve ``POST /execute`` and ``POST /execute/batch`` past FastAPI's
+    routing, dependency solving and middleware stack; every other request goes
+    to the app.
 
     For a one-endpoint job server the framework cost the worker several times
     the job: a py-spy profile under load put ~60 % of the worker's CPU in the
@@ -433,13 +513,20 @@ class _ExecuteFastPath:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] != "/execute" or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        if path not in ("/execute", "/execute/batch"):
             await self.app(scope, receive, send)
             return
         request = Request(scope, receive)
         try:
             await _REQUIRE_EXEC(request)
-            response = await _execute_response(request)
+            if path == "/execute":
+                response = await _execute_response(request)
+            else:
+                response = await _execute_batch_response(request)
         except HTTPException as exc:
             # What FastAPI's default handler answers for it.
             response = JSONResponse(

@@ -141,6 +141,30 @@ def test_two_calls_use_one_tcp_connection(no_key):
         stub.stop()
 
 
+def test_direct_http_worker_two_calls_use_one_tcp_connection(no_key):
+    import zakuro
+    from zakuro.compute import Compute
+
+    stub = _Stub()
+    try:
+        add = zakuro.fn(_add).to(Compute(uri=f"zakuro://127.0.0.1:{stub.port}", verify=False))
+        assert add(2, 3) == 5
+        assert add(2, 3) == 5
+        assert stub.accepted == 1
+    finally:
+        stub.stop()
+
+
+def test_verify_key_separates_pooled_clients():
+    c_none = _http_pool.shared_client(
+        "http://127.0.0.1:9", {}, None, httpx.Timeout(5.0), verify_key=None
+    )
+    c_mtls = _http_pool.shared_client(
+        "http://127.0.0.1:9", {}, None, httpx.Timeout(5.0), verify_key="/tmp/cert-a"
+    )
+    assert c_none is not c_mtls
+
+
 def test_a_broker_restart_between_calls_is_survived(no_key):
     stub = _Stub()
     port = stub.port
