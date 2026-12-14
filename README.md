@@ -46,6 +46,17 @@ uv run demo.py
 
 No GPU, no Docker, no account.
 
+## Reproduce on Google Colab (CLI)
+
+Reproduce the quickstart, HTTP vs QUIC transport benchmark, worker failover, and QUIC resilience checks on a fresh Google Colab VM from your terminal with [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli):
+
+```bash
+uv tool install google-colab-cli
+colab run --timeout 0 examples/colab_repro.py
+```
+
+`colab run` provisions a Colab runtime, executes [`examples/colab_repro.py`](examples/colab_repro.py), prints the measured table, and automatically releases the VM on completion. Pass `--suite transport --requests 1000 --concurrency 16` to tune individual suites, or run the script locally with `uv run examples/colab_repro.py`.
+
 ## Use it
 
 ```bash
