@@ -25,9 +25,6 @@ htmlcov/
 venv/
 env/
 
-# Rust build artifacts (crates/zakuro-wire)
-target/
-
 # Docs build output
 site/
 docs/_build/

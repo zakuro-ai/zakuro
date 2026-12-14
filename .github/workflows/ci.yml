@@ -88,28 +88,6 @@ jobs:
         if: failure()
         uses: ./.github/actions/cancel-run-on-failure
 
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Test
-        run: cargo test --all-features
-        env:
-          RUSTFLAGS: -D warnings
-      # Last step on purpose, after this job's own uploads: see the action.
-      - name: Cancel the rest of the run
-        if: failure()
-        uses: ./.github/actions/cancel-run-on-failure
-
   notice:
     runs-on: ubuntu-latest
     steps:

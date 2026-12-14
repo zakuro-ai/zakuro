@@ -24,12 +24,10 @@ uv run pre-commit install            # ruff + mypy + gitleaks on every commit
 uv run pytest                        # 90+ tests, ~30 s on a laptop
 ```
 
-For the Rust workspace (`crates/zakuro-wire`) you'll also need a stable Rust toolchain. `cargo test --workspace` from the repo root.
-
-The full dev loop runs in Docker too:
+The full dev loop runs locally via Task:
 
 ```bash
-task ci-local                        # lint, format-check, typecheck, pytest, cargo test
+task ci-local                        # lint, format-check, typecheck, pytest
 ```
 
 ## Branch + commit conventions
@@ -46,10 +44,10 @@ task ci-local                        # lint, format-check, typecheck, pytest, ca
 
 Before you click "Create PR":
 
-- [ ] `task ci-local` passes (ruff, mypy, pytest, cargo test).
-- [ ] New code has tests in `tests/` (Python) or `crates/*/tests/` (Rust).
+- [ ] `task ci-local` passes (ruff, mypy, pytest).
+- [ ] New code has tests in `tests/`.
 - [ ] Public-API changes update [`docs/STABILITY.md`](docs/STABILITY.md) and the typed surface in `zakuro/public.py`.
-- [ ] Wire-format / broker-contract changes are paired with a `zakuro-ai/zc` PR — these two repos move together via the `zakuro-wire` crate.
+- [ ] Wire-format / broker-contract changes stay byte-compatible with `docs/PROTOCOL.md` (and are paired with a `zakuro-ai/zc` PR when relevant).
 - [ ] Dockerfile / image / SBOM changes go in [`zakuro-ai/zakuro-image`](https://github.com/zakuro-ai/zakuro-image), not here.
 - [ ] PR title follows Conventional Commits and references the issue (`feat(x): … (#N)`).
 - [ ] PR body has a "Summary" + "Test plan" section. The PR template enforces this.
@@ -79,7 +77,7 @@ The pipeline, in order:
 
 1. Push a `release/vX.Y.Z` branch. CI runs against it (`.github/workflows/ci.yml`).
 2. On CI success, **Release Build** (`release.yml`) builds, signs, and pushes the worker image and its SBOM.
-3. Dispatch **Publish Packages** (`publish.yml`, manual `workflow_dispatch`) to publish the wheel to PyPI and the `zakuro-wire` crate to crates.io.
+3. Dispatch **Publish Packages** (`publish.yml`, manual `workflow_dispatch`) to publish the wheel to PyPI.
 
 `CHANGELOG.md` is the human-curated rollup — add a one-line entry under `## [Unreleased]` in the same PR as any user-visible change.
 

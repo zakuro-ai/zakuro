@@ -45,26 +45,3 @@ jobs:
           # when this is unset; the ARC runner has no PyPI trusted-publisher
           # binding yet, so the token is what actually publishes today.
           password: ${{ secrets.PYPI_API_TOKEN }}
-
-  publish-crate:
-    if: inputs.confirm_prod_deployed
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: release
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-        with:
-          ref: release/v${{ inputs.version }}
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
-      - name: Publish crate
-        # Idempotent: a re-run of this workflow (e.g. after the PyPI job failed)
-        # must not fail because the crate version already went out.
-        run: |
-          VER=$(grep -E '^version' Cargo.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
-          if curl -sf "https://crates.io/api/v1/crates/zakuro-wire/$VER" -H 'User-Agent: zakuro-publish' >/dev/null; then
-            echo "zakuro-wire $VER already on crates.io; skipping"
-          else
-            cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          fi
-        working-directory: crates/zakuro-wire

@@ -50,9 +50,6 @@ wal.jsonl
 tmp/
 docker/.env
 
-# Rust build output
-target/
-
 # Local planning docs (superpowers) — kept out of the repo
 docs/superpowers/
 **/docs/superpowers/
