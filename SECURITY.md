@@ -77,14 +77,14 @@ We follow **coordinated disclosure**.
 2. We confirm or decline the vulnerability and agree a fix window with you. Typical windows: 30 days (Critical), 60 days (High), 90 days (Moderate).
 3. We prepare a patched release, a CVE (where applicable), and a credit line.
 4. We coordinate a disclosure date with you. Default is **30 days after a fix ships**, or sooner if the issue is already public.
-5. We publish a GitHub Security Advisory and add the CVE to [`docs/security/advisories.md`](docs/security/advisories.md).
+5. We publish a GitHub Security Advisory with the CVE and remediation details.
 
 If we miss our triage SLA you are free to disclose publicly without further notice; in that case please give us a heads-up email so we can prepare.
 
-## Verifying releases
+## Release signing
 
-Every wheel and container image is signed (Cosign keyless) and accompanied by a SLSA L3 provenance attestation. The verification one-liners live at [`docs/security/verifying-releases.md`](docs/security/verifying-releases.md).
+Published worker container images are signed with Cosign keyless signatures and ship with a CycloneDX SBOM artifact.
 
-## Hall of fame
+## Acknowledgements
 
-Security researchers who have responsibly disclosed issues to us are credited in [`docs/security/hall-of-fame.md`](docs/security/hall-of-fame.md) (with their permission). We do not run a paid bug-bounty program at this time.
+Security researchers who have responsibly disclosed issues to us are credited in the corresponding GitHub Security Advisory (with their permission). We do not run a paid bug-bounty program at this time.

@@ -11,9 +11,7 @@ This crate is the single source of truth for the byte-level shape of every dispa
 - the **Zakuro worker** (Python, [`zakuro-ai/zakuro`](https://github.com/zakuro-ai/zakuro)) — runs `@zk.fn`-decorated callables;
 - the **zc broker** (Rust, [`zakuro-ai/zc`](https://github.com/zakuro-ai/zc)) — routes dispatches and meters usage (billed in yen).
 
-Putting the schema in its own crate, rather than duplicating struct definitions in each repo, makes the contract mechanically enforceable: both consumers depend on the same crate version via Cargo's resolver, and any wire-incompatible change forces a coordinated version bump.
-
-See [zakuro RFC 0001](https://github.com/zakuro-ai/zakuro/blob/master/docs/rfcs/0001-wire-format-postcard.md) for the architectural decision.
+Putting the schema in its own crate, rather than duplicating struct definitions in each repo, makes the contract mechanically enforceable: both consumers depend on the same crate version via Cargo's resolver, and any wire-incompatible change forces a coordinated version bump. See [`docs/PROTOCOL.md`](https://github.com/zakuro-ai/zakuro/blob/master/docs/PROTOCOL.md) for the wire protocol specification.
 
 ## v0.1 surface
 

@@ -1,2 +1,0 @@
-#!/command/execlineb -P
-s6-log -b -- n20 s1000000 /var/log/zakuro_worker
