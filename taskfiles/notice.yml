@@ -2,7 +2,7 @@ version: '3'
 
 tasks:
   generate:
-    desc: Regenerate NOTICE from the resolved Python + Rust dependency tree
+    desc: Regenerate NOTICE from the resolved Python dependency tree
     cmds:
       - uv sync --all-extras --frozen
       - uv run --frozen --with pip-licenses python scripts/generate_notice.py
