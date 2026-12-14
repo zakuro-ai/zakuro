@@ -12,8 +12,7 @@
 //! definitions in each repo) makes the wire contract mechanically
 //! enforceable: both consumers depend on the same crate version via
 //! Cargo's resolver, and any schema-breaking change forces a coordinated
-//! version bump. See [zakuro RFC 0001](https://github.com/zakuro-ai/zakuro/blob/master/docs/rfcs/0001-wire-format-postcard.md)
-//! for the architecture decision behind this layout.
+//! version bump.
 //!
 //! # What's covered (v0.1)
 //!

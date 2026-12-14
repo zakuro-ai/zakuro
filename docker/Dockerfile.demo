@@ -1,5 +1,0 @@
-FROM python:3.14-slim
-RUN pip install --no-cache-dir cloudpickle requests
-COPY docker/mesh-demo.py /app/demo.py
-WORKDIR /app
-ENTRYPOINT ["python", "demo.py"]

@@ -1,9 +1,4 @@
-# Worker image (slim variant). The distroless variant lives in
-# Dockerfile.distroless and shares the same builder approach to keep image
-# behaviour identical between variants.
-#
-# The base image is digest-pinned; Dependabot tracks both the tag and the
-# digest under the `docker` ecosystem (see .github/dependabot.yml).
+# Worker image (slim variant). Base image is digest-pinned.
 
 # ----- builder stage ---------------------------------------------------
 # Build the wheel from source inside the image so `docker build` works from

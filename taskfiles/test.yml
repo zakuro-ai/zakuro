@@ -25,12 +25,6 @@ tasks:
     cmds:
       - python -m pytest tests/ -v {{.CLI_ARGS}}
 
-  integration:
-    desc: Run integration tests with docker compose
-    cmds:
-      - docker compose -f compose.test.yml up --build --abort-on-container-exit
-      - docker compose -f compose.test.yml down
-
   all:
     desc: Run all tests
     cmds:

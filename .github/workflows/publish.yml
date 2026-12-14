@@ -1,9 +1,8 @@
 name: Publish Packages
 # Runs on GitHub-hosted runners, NOT the self-hosted `cpu` ARC pool: this is a
 # PUBLIC repo, and the org runner group disallows public repositories on
-# purpose (see the `bench` job in ci.yml — a public repo with self-hosted
-# runners is an RCE vector). Public repos get free hosted minutes, which is
-# also why ci.yml already runs there.
+# purpose (a public repo with self-hosted runners is an RCE vector). Public
+# repos get free hosted minutes, which is also why ci.yml already runs there.
 
 on:
   workflow_dispatch:

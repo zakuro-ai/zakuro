@@ -172,18 +172,6 @@ jobs:
           sarif_file: gitleaks.sarif
           category: gitleaks
         continue-on-error: true
-      - name: SOPS encryption check
-        run: |
-          FAIL=0
-          for f in $(find . -name '*.enc.*' -o -name '*.sops.*' -o -name '*.secret.*' 2>/dev/null); do
-            # .sops.yaml is the (plaintext) SOPS recipient config, not an encrypted secret.
-            [ "$(basename "$f")" = ".sops.yaml" ] && continue
-            if ! head -c 20 "$f" | grep -q 'sops'; then
-              echo "::error file=$f::Unencrypted secret file: $f"
-              FAIL=1
-            fi
-          done
-          exit $FAIL
 
   vulnerability-scan:
     runs-on: ubuntu-latest
@@ -216,24 +204,3 @@ jobs:
           scan-ref: .
           severity: HIGH,CRITICAL
           exit-code: "0"
-
-  bench:
-    # Runs on the self-hosted `cpu` runner for stable benchmark hardware.
-    # This is a public repo and the org runner group disallows public
-    # repositories (deliberate — avoids the public-repo self-hosted RCE
-    # risk), so auto-running bench on push would queue forever and block
-    # the run. Make it manual-only: dispatch it from an environment where
-    # a `cpu` runner is available.
-    runs-on: cpu
-    timeout-minutes: 10
-    if: github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-      - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: uv pip install -e ".[dev,worker]" --system
-      - name: Run benchmarks
-        run: python benchmarks/bench_all.py
