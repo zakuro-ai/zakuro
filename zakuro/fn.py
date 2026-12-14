@@ -68,12 +68,13 @@ class Fn(Generic[R]):
 
     def _execute_single_compute(self, *args: Any, **kwargs: Any) -> R:
         """Dispatch to a single Compute target — the original single-worker path."""
-        if self._compute is None:
+        compute = self._compute
+        if compute is None:
             raise RuntimeError("No compute target. Use .to(compute) first.")
 
-        uri = self._compute.uri
-        if uri is None and self._compute.host is not None:
-            uri = f"zakuro://{self._compute.host}:{self._compute.port}"
+        uri = compute.uri
+        if uri is None and compute.host is not None:
+            uri = f"zakuro://{compute.host}:{compute.port}"
 
         if uri is None:
             from zakuro.standalone import (
@@ -84,21 +85,21 @@ class Fn(Generic[R]):
 
             uri = detect_backend()
             if uri is None:
-                ensure_standalone_is_safe(self._compute)
+                ensure_standalone_is_safe(compute)
                 # Standalone fallback: execute in-process under advisory limits.
-                with applied_resource_limits(self._compute):
+                with applied_resource_limits(compute):
                     return self._func(*args, **kwargs)
-            self._compute.uri = uri
+            compute.uri = uri
             # Assigning `uri` after construction does not re-run
             # `__post_init__`, so host/port would stay None and `.endpoint`
             # would return the "zc://in-process" placeholder -- which httpx
             # rejects as an unsupported protocol. Resolve it explicitly.
-            self._compute._resolve_uri()
+            compute._resolve_uri()
 
         from zakuro.processors.registry import get_processor
 
         func_bytes = cloudpickle.dumps(self._func)
-        processor = get_processor(uri, self._compute)
+        processor = get_processor(uri, compute)
         with processor:
             result = cast(R, processor.execute(func_bytes, args, kwargs))
         # What the broker charged for that call, so a caller can see it

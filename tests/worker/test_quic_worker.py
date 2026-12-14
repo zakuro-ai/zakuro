@@ -120,3 +120,35 @@ def test_quic_execute_retries_on_transient_connection_error() -> None:
         result = proc.execute(func_bytes, args, kwargs)
     # The bytes returned by fake_run_sync second call are a cloudpickle of 42.
     assert result == 42
+
+
+def test_quic_connection_is_pooled_and_multiplexes_concurrent_calls() -> None:
+    """Multiple calls and threads reuse a single pooled QUIC connection."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from zakuro.processors import quic as quic_mod
+    from zakuro.processors.base import ProcessorConfig
+    from zakuro.processors.quic import QuicProcessor
+
+    quic_mod.close_all()
+    with zk.Worker.spawn(name="quic-pool", transport="quic") as worker:
+        compute = worker.compute(verify=False)
+        config = ProcessorConfig(scheme="quic", host=worker.host, port=worker.port)
+
+        p1 = QuicProcessor(config, compute)
+        p1.connect()
+        proto_1 = p1._protocol
+        p1.disconnect()
+
+        p2 = QuicProcessor(config, compute)
+        p2.connect()
+        proto_2 = p2._protocol
+        p2.disconnect()
+
+        assert proto_1 is not None and proto_1 is proto_2
+
+        fn_inc = zk.fn(lambda x: x + 1).to(compute)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            out = list(pool.map(fn_inc, range(40)))
+        assert out == [i + 1 for i in range(40)]
+    quic_mod.close_all()

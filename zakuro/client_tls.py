@@ -41,18 +41,22 @@ def load_client_tls() -> tuple[Path, Path, Path] | None:
     return paths[0], paths[1], paths[2]
 
 
-def client_ssl_context() -> ssl.SSLContext | None:
-    """SSL context with the client cert loaded and the worker verified against ``ca.crt``."""
-    material = load_client_tls()
-    if material is None:
-        return None
-    cert, key, ca = material
+def build_client_ssl_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
+    """Build an SSL context from explicit mTLS paths (never returns ``None``)."""
     try:
         ctx = ssl.create_default_context(cafile=str(ca))
         ctx.load_cert_chain(str(cert), str(key))
     except (ssl.SSLError, OSError) as exc:
         raise ClientTlsError(f"{ENV_VAR}: cannot load client TLS material: {exc}") from exc
     return ctx
+
+
+def client_ssl_context() -> ssl.SSLContext | None:
+    """SSL context with the client cert loaded and the worker verified against ``ca.crt``."""
+    material = load_client_tls()
+    if material is None:
+        return None
+    return build_client_ssl_context(*material)
 
 
 def apply_quic_client_tls(config):  # type: ignore[no-untyped-def]

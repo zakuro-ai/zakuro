@@ -370,3 +370,46 @@ def test_the_access_log_is_off_unless_asked(monkeypatch) -> None:
     monkeypatch.setenv("ZAKURO_ACCESS_LOG", "1")
     cli.main()
     assert captured["access_log"] is True
+
+
+def test_execute_batch_zkb1_roundtrip(client: TestClient) -> None:
+    """POST /execute/batch speaks ZKB1 binary framing and runs all jobs."""
+    from zakuro.processors._payload import build_execute_payload
+    from zakuro.task import _decode_results, _encode_request
+
+    func_bytes = cloudpickle.dumps(lambda x: x * x)
+    entries = [(i, b"", build_execute_payload(func_bytes, (i,), {})) for i in range(10)]
+    response = client.post("/execute/batch", content=_encode_request(entries))
+    assert response.status_code == 200
+    decoded = {
+        jid: (ok, cloudpickle.loads(body)) for jid, ok, body in _decode_results(response.content)
+    }
+    assert decoded == {i: (True, i * i) for i in range(10)}
+
+
+def test_execute_batch_invalid_header_returns_400(client: TestClient) -> None:
+    """Malformed ZKB1 headers or truncated frames are rejected with 400."""
+    assert client.post("/execute/batch", content=b"NOPE1234").status_code == 400
+    assert client.post("/execute/batch", content=b"ZKB1\x01\x00\x00\x00\x00").status_code == 400
+
+
+def test_execute_batch_propagates_user_exception_per_job(client: TestClient) -> None:
+    """A failing job in a ZKB1 batch returns its exception without failing siblings."""
+    from zakuro.task import _decode_results, _encode_request
+
+    def maybe_fail(x: int) -> int:
+        if x == 2:
+            raise ValueError("bad input 2")
+        return x + 10
+
+    entries = [
+        (i, b"", cloudpickle.dumps({"func": maybe_fail, "args": (i,), "kwargs": {}}))
+        for i in range(4)
+    ]
+    response = client.post("/execute/batch", content=_encode_request(entries))
+    assert response.status_code == 200
+    by_id = {jid: cloudpickle.loads(body) for jid, _ok, body in _decode_results(response.content)}
+    assert by_id[0] == 10
+    assert by_id[1] == 11
+    assert isinstance(by_id[2], ValueError)
+    assert by_id[3] == 13
