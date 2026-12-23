@@ -80,7 +80,8 @@ class ProcessorConfig:
     @property
     def endpoint(self) -> str:
         """Get the full endpoint URL."""
-        return f"{self.scheme}://{self.host}:{self.port}{self.path}"
+        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"{self.scheme}://{host}:{self.port}{self.path}"
 
 
 class Processor(ABC):

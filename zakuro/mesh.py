@@ -28,15 +28,19 @@ only its own worker, so for a peer the two are the same thing. Compare the
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from zakuro._net import format_url, split_host_port
 
 __all__ = [
     "NodeInfo",
@@ -57,10 +61,7 @@ _LOCAL_BROKER_PORTS = (9000, 9002, 9001, 9003, 9004)
 _DEFAULT_MESH_PROXY = "127.0.0.1:18888"
 
 _MESH_PREFIX = "10.13.13."
-
-#: The dashboard ``zc`` signs in to when the credentials name none (zc's
-#: ``PROD_API_URL``).
-_PROD_API_URL = "https://hub.zakuro-ai.com"
+_MESH_NETWORK = ipaddress.IPv4Network(f"{_MESH_PREFIX}0/24")
 
 #: How long a discovery result is reused. Resolving `zc://node-<fp>` re-runs
 #: discovery, so a loop over `nodes()` used to rescan the whole mesh once per
@@ -70,16 +71,72 @@ _PROD_API_URL = "https://hub.zakuro-ai.com"
 #: consistent view. Short enough that a node appearing or going away is picked
 #: up within a job's lifetime.
 _CACHE_TTL_SECONDS = 30.0
+_MESH_PROXY_HIT_TTL_SECONDS = 5.0
+_MESH_PROXY_MISS_TTL_SECONDS = 2.0
+_LOCAL_BROKER_MISS_TTL_SECONDS = 5.0
 
+_cache_lock = threading.Lock()
 _cache: tuple[float, list[NodeInfo]] | None = None
 
 
 _account_id: str | None = None
-_cred_cache: dict[str, tuple[int, int, str | None]] = {}
+# Maps str(credentials_path) -> (st_ino, st_mtime_ns, st_size, api_key, api_url)
+_cred_cache: dict[str, tuple[int, int, int, str | None, str | None]] = {}
+# Cached (addr, expires_at_monotonic, resolved_url_or_None)
+_proxy_cache: tuple[str, float, str | None] | None = None
+
+
+@dataclass(frozen=True)
+class _LocalBrokerMiss:
+    expires_at: float
+
+
+_local_broker: str | _LocalBrokerMiss | None = None
 
 
 def _home() -> Path:
     return Path(os.environ.get("ZAKURO_HOME", Path.home() / ".zakuro"))
+
+
+def _read_credentials_file() -> tuple[str | None, str | None]:
+    """Read ``(api_key, api_url)`` from ``$ZAKURO_HOME/credentials``, stat-cached."""
+    cred_path = _home() / "credentials"
+    try:
+        st = cred_path.stat()
+    except OSError:
+        return None, None
+    cache_key = str(cred_path)
+    with _cache_lock:
+        cached = _cred_cache.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == st.st_ino
+            and cached[1] == st.st_mtime_ns
+            and cached[2] == st.st_size
+        ):
+            return cached[3], cached[4]
+    found_key: str | None = None
+    found_url: str | None = None
+    try:
+        for line in cred_path.read_text().splitlines():
+            if found_key is None:
+                mk = re.match(r'\s*api_key\s*[:=]\s*"?([^"\s]+)', line)
+                if mk:
+                    found_key = mk.group(1)
+                    if found_url is not None:
+                        break
+                    continue
+            if found_url is None:
+                mu = re.match(r'\s*api_url\s*[:=]\s*"?([^"\s]+)', line)
+                if mu:
+                    found_url = mu.group(1).rstrip("/")
+                    if found_key is not None:
+                        break
+    except OSError:
+        return None, None
+    with _cache_lock:
+        _cred_cache[cache_key] = (st.st_ino, st.st_mtime_ns, st.st_size, found_key, found_url)
+    return found_key, found_url
 
 
 def api_key() -> str | None:
@@ -94,45 +151,24 @@ def api_key() -> str | None:
         value = os.environ.get(var)
         if value and value.strip():
             return value.strip()
-    cred_path = _home() / "credentials"
-    try:
-        st = cred_path.stat()
-    except OSError:
-        return None
-    cache_key = str(cred_path)
-    cached = _cred_cache.get(cache_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
-    found: str | None = None
-    try:
-        for line in cred_path.read_text().splitlines():
-            m = re.match(r'\s*api_key\s*[:=]\s*"?([^"\s]+)', line)
-            if m:
-                found = m.group(1)
-                break
-    except OSError:
-        return None
-    _cred_cache[cache_key] = (st.st_mtime_ns, st.st_size, found)
-    return found
+    return _read_credentials_file()[0]
 
 
 def api_url() -> str | None:
     """The dashboard's base URL — the only authority on what an account holds.
 
-    `ZAKURO_API_URL` wins, then the `api_url` line `zc login` writes into the
-    credentials file, next to the key.
+    ``ZAKURO_API_URL`` wins, then the ``api_url`` line ``zc login`` writes into
+    the credentials file next to the key, then :func:`zakuro.hub.resolve_hub_url`.
     """
     value = os.environ.get("ZAKURO_API_URL")
     if value and value.strip():
         return value.strip().rstrip("/")
-    try:
-        for line in (_home() / "credentials").read_text().splitlines():
-            m = re.match(r'\s*api_url\s*[:=]\s*"?([^"\s]+)', line)
-            if m:
-                return m.group(1).rstrip("/")
-    except OSError:
-        pass
-    return None
+    file_url = _read_credentials_file()[1]
+    if file_url is not None:
+        return file_url
+    from zakuro.hub import resolve_hub_url
+
+    return resolve_hub_url()
 
 
 def account_id(timeout: float = 6.0) -> str | None:
@@ -143,26 +179,31 @@ def account_id(timeout: float = 6.0) -> str | None:
     be the sort of chattiness the batching exists to avoid.
     """
     global _account_id
-    if _account_id is not None:
-        return _account_id
+    with _cache_lock:
+        if _account_id is not None:
+            return _account_id
     key = api_key()
     if not key:
         return None
-    import httpx
+    from zakuro.processors._http_pool import pooled_get
+    from zakuro.security import ensure_secure_for_key
 
     for node in nodes():
-        host = node.endpoint.split(":")[0]
         try:
-            with httpx.Client(proxy=proxy_for(host), timeout=timeout) as client:
-                reply = client.get(
-                    f"http://{node.endpoint}/me",
-                    headers={"Authorization": f"Bearer {key}"},
-                )
+            url = f"http://{node.endpoint}/me"
+            ensure_secure_for_key(url)
+            reply = pooled_get(
+                url,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=timeout,
+            )
             if reply.status_code == 200:
                 found = reply.json().get("user_id")
                 if found:
-                    _account_id = str(found)
-                    return _account_id
+                    resolved = str(found)
+                    with _cache_lock:
+                        _account_id = resolved
+                    return resolved
         except Exception:
             continue
     return None
@@ -173,27 +214,48 @@ def mesh_proxy_url() -> str | None:
 
     Returned only when something is actually listening: handing httpx a proxy
     that is not there turns every mesh call into a connect timeout, which reads
-    like a dead mesh rather than a missing sidecar.
+    like a dead mesh rather than a missing sidecar. Cached for a short TTL
+    (5 s hit / 2 s miss, keyed on ``ZC_MESH_PROXY``) so hot RPC paths do not
+    open and tear down a TCP socket on every call.
     """
+    global _proxy_cache
     addr = os.environ.get("ZC_MESH_PROXY", _DEFAULT_MESH_PROXY)
-    host, _, port = addr.partition(":")
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _proxy_cache
+        if cached is not None and cached[0] == addr and now < cached[1]:
+            return cached[2]
+
+    result: str | None
     try:
-        with socket.create_connection((host, int(port or 18888)), timeout=1.0):
-            return f"http://{addr}"
+        host, parsed_port = split_host_port(addr, default_port=18888)
+        if not host or parsed_port is None:
+            raise ValueError("empty proxy host or port")
+        with socket.create_connection((host, parsed_port), timeout=1.0):
+            result = format_url("http", host, parsed_port)
     except (OSError, ValueError):
-        return None
+        result = None
+
+    ttl = _MESH_PROXY_HIT_TTL_SECONDS if result is not None else _MESH_PROXY_MISS_TTL_SECONDS
+    with _cache_lock:
+        _proxy_cache = (addr, time.monotonic() + ttl, result)
+    return result
 
 
 def reset_cache() -> None:
-    """Forget the discovery cache, so the next `nodes()` rescans.
+    """Forget cached discovery, credentials, local-broker, and mesh-proxy state.
 
     Needed by anything that changes what discovery would find -- a test
     pointing `ZAKURO_HOME` at a different roster, or a caller that has just
-    brought a node up and does not want to wait out the TTL.
+    brought a node or proxy up and does not want to wait out the TTL.
     """
-    global _cache, _account_id
-    _cache = None
-    _account_id = None
+    global _cache, _account_id, _proxy_cache, _local_broker
+    with _cache_lock:
+        _cache = None
+        _account_id = None
+        _proxy_cache = None
+        _local_broker = None
+        _cred_cache.clear()
 
 
 def _needs_proxy(host: str) -> bool:
@@ -202,8 +264,19 @@ def _needs_proxy(host: str) -> bool:
     Loopback never does, and routing it through the proxy would mean leaving
     the machine and coming back -- slower, and broken when the sidecar is down,
     for the one node that is reachable without a mesh at all.
+
+    Membership is checked strictly via :class:`ipaddress.IPv4Address` against
+    the mesh ``/24`` CIDR so attacker-controlled hostnames starting with the
+    mesh prefix cannot bypass :func:`zakuro.security.ensure_secure_for_key`.
     """
-    return host.startswith(_MESH_PREFIX)
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(cleaned)
+    except ipaddress.AddressValueError:
+        return False
+    return addr in _MESH_NETWORK
 
 
 def proxy_for(host: str) -> str | None:
@@ -258,15 +331,13 @@ class NodeInfo:
 
 
 def _get_json(url: str, timeout: float, headers: dict | None = None) -> Any:
-    import httpx
+    from zakuro.processors._http_pool import pooled_get
 
-    host = url.split("//", 1)[-1].split(":")[0]
     try:
-        with httpx.Client(proxy=proxy_for(host), timeout=timeout) as c:
-            r = c.get(url, headers=headers or {})
-            if r.status_code != 200:
-                return None
-            return r.json()
+        r = pooled_get(url, headers=headers or {}, timeout=timeout)
+        if r.status_code != 200:
+            return None
+        return r.json()
     except Exception:
         return None
 
@@ -283,7 +354,11 @@ def _hub_roster_endpoints(timeout: float = 6.0) -> list[str]:
     key = api_key()
     if not key:
         return []
-    url = api_url() or _PROD_API_URL
+    from zakuro.hub import PROD_API_URL
+    from zakuro.security import ensure_secure_for_key
+
+    url = api_url() or PROD_API_URL
+    ensure_secure_for_key(url)
     rows = _get_json(f"{url}/api/broker/node/roster", timeout, headers={"X-Broker-Api-Key": key})
     if not isinstance(rows, list):
         return []
@@ -320,11 +395,15 @@ def _endpoints() -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def _workers_by_node(endpoint: str) -> dict[str, set[str]]:
-    data = _get_json(f"http://{endpoint}/workers", 6.0) or {}
+def _workers_by_node(endpoint: str, timeout: float = 6.0) -> dict[str, set[str]]:
+    data = _get_json(f"http://{endpoint}/workers", timeout) or {}
     out: dict[str, set[str]] = {}
     for w in data.get("workers") or []:
-        out.setdefault(w.get("node") or "?", set()).add(w.get("name"))
+        if not isinstance(w, dict):
+            continue
+        name = w.get("name")
+        if name:
+            out.setdefault(w.get("node") or "?", set()).add(str(name))
     return out
 
 
@@ -355,10 +434,13 @@ def nodes(timeout: float = 4.0, refresh: bool = False) -> list[NodeInfo]:
         )
 
     global _cache
-    if not refresh and _cache is not None:
-        cached_at, cached = _cache
-        if time.monotonic() - cached_at < _CACHE_TTL_SECONDS:
-            return cached
+    if not refresh:
+        with _cache_lock:
+            cached_entry = _cache
+        if cached_entry is not None:
+            cached_at, cached = cached_entry
+            if time.monotonic() - cached_at < _CACHE_TTL_SECONDS:
+                return cached
 
     endpoints = _endpoints()
     if not endpoints:
@@ -371,21 +453,38 @@ def nodes(timeout: float = 4.0, refresh: bool = False) -> list[NodeInfo]:
     best: dict[str, NodeInfo] = {}
     for n in probed:
         seen = best.get(n.node_id)
-        if seen is None or n.endpoint.startswith("127.0.0.1"):
+        if seen is None or n.endpoint.startswith(("127.0.0.1:", "[::1]:")):
             best[n.node_id] = n
 
-    # One registry read names every node's own workers, for checking that a
-    # placement landed where it was addressed.
-    if probed:
-        owned = _workers_by_node(probed[0].endpoint)
-        for n in best.values():
-            n.workers = owned.get(n.node_id, set())
+    # Prefer an aggregating local broker first (one /workers read covers the
+    # whole mesh when one is running). When no local aggregator is active — or
+    # a peer wasn't reported by the first broker — query each missing peer's
+    # own /workers endpoint in parallel so every discovered node carries its
+    # own workers for Task.plan(nodes=zk.nodes()).
+    if best:
+        best_nodes = list(best.values())
+        primary = next(
+            (n for n in best_nodes if n.endpoint.startswith(("127.0.0.1:", "[::1]:"))),
+            probed[0],
+        )
+        owned = _workers_by_node(primary.endpoint)
+        for n in best_nodes:
+            n.workers.update(owned.get(n.node_id, set()))
+
+        missing = [n for n in best_nodes if not n.workers and n.endpoint != primary.endpoint]
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(len(missing), 16)) as pool:
+                peer_maps = list(pool.map(lambda n: _workers_by_node(n.endpoint), missing))
+            for peer_owned in peer_maps:
+                for nid, names in peer_owned.items():
+                    target = best.get(nid)
+                    if target is not None:
+                        target.workers.update(names)
+
     found = sorted(best.values(), key=lambda n: n.name)
-    _cache = (time.monotonic(), found)
+    with _cache_lock:
+        _cache = (time.monotonic(), found)
     return found
-
-
-_local_broker: str | None = None
 
 
 def local_broker(timeout: float = 0.3) -> str | None:
@@ -393,17 +492,28 @@ def local_broker(timeout: float = 0.3) -> str | None:
 
     The one broker an unpinned Task talks to: zc places the work from there
     (``X-Zakuro-Placement: mesh``), so the SDK does not enumerate the mesh.
-    Found once per process and remembered; loopback answers in
-    milliseconds, so a short timeout per port is plenty.
+    Positive hits are remembered until :func:`reset_cache`; negative misses
+    are cached for a short TTL so repeated calls do not re-scan 11 ports on
+    every invocation.
     """
     global _local_broker
-    if _local_broker is not None:
-        return _local_broker
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _local_broker
+    if isinstance(cached, str):
+        return cached
+    if isinstance(cached, _LocalBrokerMiss) and now < cached.expires_at:
+        return None
     for port in range(9000, 9011):
         health = _get_json(f"http://127.0.0.1:{port}/health", timeout)
         if health and health.get("service") == "zakuro-broker":
-            _local_broker = f"127.0.0.1:{port}"
-            return _local_broker
+            found = f"127.0.0.1:{port}"
+            with _cache_lock:
+                _local_broker = found
+            return found
+    with _cache_lock:
+        if not isinstance(_local_broker, str):
+            _local_broker = _LocalBrokerMiss(time.monotonic() + _LOCAL_BROKER_MISS_TTL_SECONDS)
     return None
 
 

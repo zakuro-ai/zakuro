@@ -41,6 +41,7 @@ Transport safety (ZAKURO-0017):
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -49,6 +50,8 @@ from typing import Any, BinaryIO
 
 import httpx
 
+from zakuro._net import format_url
+from zakuro.processors._http_pool import pooled_post
 from zakuro.security import ensure_secure_for_key
 
 _UUID_RE = re.compile(
@@ -74,6 +77,7 @@ class ChatResult:
     usage: dict = field(default_factory=dict)
     charged: float = 0.0
     provider: str = ""
+    balance: float = 0.0
 
 
 @dataclass
@@ -89,12 +93,63 @@ class TranscriptResult:
     balance: float = 0.0
 
 
+@dataclass
+class PredictResult:
+    """Result of a :meth:`Model.predict` call."""
+
+    outputs: Any
+    charged: float = 0.0
+    balance: float = 0.0
+    raw: dict[str, Any] = field(default_factory=dict)
+    prediction_id: str | None = None
+
+
+def _header_get(response: Any, name: str) -> str | None:
+    """Read a response header case-insensitively, tolerating test stubs without ``headers``."""
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return str(value)
+    lowered = name.lower()
+    for key, val in headers.items():
+        if str(key).lower() == lowered:
+            return str(val)
+    return None
+
+
+def _extract_balance(data: dict[str, Any], response: Any) -> float:
+    """Read post-charge balance from JSON ``balance`` or ``X-Zakuro-Balance`` header."""
+    raw = data.get("balance")
+    if raw is None:
+        raw = _header_get(response, "X-Zakuro-Balance")
+    return _coerce_float(raw, 0.0)
+
+
 def _coerce_float(value: Any, default: float = 0.0) -> float:
     """Best-effort coercion of a wire value (often a string) to a float."""
     try:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _extract_charged(data: dict[str, Any]) -> float:
+    """Read billed amount from ``charged`` (Hub) or ``charged_zkcr`` (zc broker)."""
+    raw = data.get("charged")
+    if raw is None:
+        raw = data.get("charged_zkcr")
+    return _coerce_float(raw, 0.0)
+
+
+def _extract_outputs(data: Any) -> Any:
+    """Extract prediction payload from common Hub response envelope keys."""
+    if isinstance(data, dict):
+        for key in ("outputs", "predictions", "output", "result"):
+            if key in data:
+                return data[key]
+    return data
 
 
 def _model_uuid(uri: str) -> str:
@@ -175,7 +230,7 @@ class Model:
         from zakuro.config import Config
 
         config = Config.load()
-        return f"http://{config.default_host}:{config.default_port}"
+        return format_url("http", config.default_host, config.default_port)
 
     @property
     def hub_url(self) -> str:
@@ -233,7 +288,7 @@ class Model:
         if api_key:
             ensure_secure_for_key(broker_url)
         try:
-            response = httpx.post(
+            response = pooled_post(
                 f"{broker_url}/infer",
                 json=body,
                 headers=headers,
@@ -254,8 +309,9 @@ class Model:
         return ChatResult(
             content=data.get("content", ""),
             usage=data.get("usage", {}),
-            charged=data.get("charged", 0.0),
+            charged=_extract_charged(data),
             provider=data.get("provider", ""),
+            balance=_extract_balance(data, response),
         )
 
     def _chat_hub(self, messages: list[dict], max_tokens: int, params: dict) -> ChatResult:
@@ -266,10 +322,11 @@ class Model:
                 "(or pass api_key=) to call a model through the hub."
             )
         hub_url = self.hub_url
+        ensure_secure_for_key(hub_url)
         url = f"{hub_url}/api/models/{_model_uuid(self.uri)}/infer"
         body = {"messages": messages, "max_tokens": max_tokens, **params}
         try:
-            response = httpx.post(
+            response = pooled_post(
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -290,8 +347,119 @@ class Model:
         return ChatResult(
             content=data.get("content", ""),
             usage=data.get("usage", {}),
-            charged=_coerce_float(data.get("charged", 0.0)),
+            charged=_extract_charged(data),
             provider="hub",
+            balance=_extract_balance(data, response),
+        )
+
+    def predict(
+        self,
+        inputs: Any = None,
+        *,
+        file: str | Path | BinaryIO | None = None,
+        **params: Any,
+    ) -> PredictResult:
+        """Run general prediction inference via ``POST /api/models/{id}/predict``.
+
+        Supports either JSON payloads (``{"inputs": ...}``) or multipart file
+        uploads (passing ``file=path_or_stream``).
+
+        Args:
+            inputs: JSON-serializable input value sent as ``{"inputs": inputs}``.
+            file: Optional path or binary file object uploaded under ``"file"``.
+            **params: Additional request fields merged into the JSON body or
+                form data.
+
+        Returns:
+            A :class:`PredictResult` carrying ``outputs``, ``charged``, and ``balance``.
+
+        Raises:
+            ModelInferenceError: If no API key is configured, transport fails, or
+                the hub returns a non-2xx response.
+            ValueError: If neither ``inputs``, ``file``, nor ``params`` is provided.
+        """
+        api_key = self._api_key or os.environ.get("ZAKURO_API_KEY")
+        if not api_key:
+            raise ModelInferenceError(
+                "No API key: set the ZAKURO_API_KEY environment variable "
+                "(or pass api_key=) to call a model through the hub."
+            )
+        hub_url = self.hub_url
+        ensure_secure_for_key(hub_url)
+        model_id = _model_uuid(self.uri)
+        url = f"{hub_url}/api/models/{model_id}/predict"
+        headers = {"Authorization": f"Bearer {api_key}"}
+
+        if file is not None:
+            form_data: dict[str, Any] = {}
+            if inputs is not None:
+                form_data["inputs"] = inputs if isinstance(inputs, str) else json.dumps(inputs)
+            for k, v in params.items():
+                form_data[k] = v if isinstance(v, str) else json.dumps(v)
+            if isinstance(file, (str, Path)):
+                path = Path(file)
+                with open(path, "rb") as fh:
+                    return self._post_predict_file(url, fh, path.name, form_data, headers)
+            filename = Path(getattr(file, "name", None) or "input").name
+            return self._post_predict_file(url, file, filename, form_data, headers)
+
+        if inputs is None and not params:
+            raise ValueError("Model.predict() requires inputs or file")
+        body: dict[str, Any] = {"inputs": inputs, **params} if inputs is not None else dict(params)
+        try:
+            response = pooled_post(
+                url,
+                json=body,
+                headers=headers,
+                timeout=_INFER_TIMEOUT,
+            )
+        except httpx.HTTPError as exc:
+            raise ModelInferenceError(
+                f"Failed to reach hub at {hub_url} for model {self.uri}: {exc}"
+            ) from exc
+        return self._parse_predict_response(response)
+
+    def _post_predict_file(
+        self,
+        url: str,
+        stream: BinaryIO,
+        filename: str,
+        form_data: dict[str, Any],
+        headers: dict[str, str],
+    ) -> PredictResult:
+        post_kwargs: dict[str, Any] = {
+            "files": {"file": (filename, stream)},
+            "headers": headers,
+            "timeout": _INFER_TIMEOUT,
+        }
+        if form_data:
+            post_kwargs["data"] = form_data
+        try:
+            response = pooled_post(url, **post_kwargs)
+        except httpx.HTTPError as exc:
+            raise ModelInferenceError(
+                f"Failed to reach hub at {self.hub_url} for model {self.uri}: {exc}"
+            ) from exc
+        return self._parse_predict_response(response)
+
+    def _parse_predict_response(self, response: httpx.Response) -> PredictResult:
+        if response.status_code < 200 or response.status_code >= 300:
+            message = _extract_error_message(response)
+            raise ModelInferenceError(
+                f"Prediction request for model {self.uri} failed "
+                f"({response.status_code}): {message}"
+            )
+        data = response.json()
+        raw = data if isinstance(data, dict) else {}
+        prediction_id = _header_get(response, "X-Prediction-Id")
+        if prediction_id is None and raw.get("prediction_id") is not None:
+            prediction_id = str(raw["prediction_id"])
+        return PredictResult(
+            outputs=_extract_outputs(data),
+            charged=_extract_charged(raw) if raw else 0.0,
+            balance=_extract_balance(raw, response),
+            raw=raw,
+            prediction_id=prediction_id,
         )
 
     def transcribe(
@@ -320,18 +488,21 @@ class Model:
         Raises:
             ModelInferenceError: If the hub returns a non-2xx response.
         """
+        api_key = self._api_key or os.environ.get("ZAKURO_API_KEY")
+        if not api_key:
+            raise ModelInferenceError(
+                "No API key: set the ZAKURO_API_KEY environment variable "
+                "(or pass api_key=) to call a model through the hub."
+            )
+
+        hub_url = self.hub_url
+        ensure_secure_for_key(hub_url)
+        headers = {"Authorization": f"Bearer {api_key}"}
+
         data = dict(params)
         if language is not None:
             data["language"] = language
 
-        headers = {}
-        api_key = self._api_key or os.environ.get("ZAKURO_API_KEY")
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        hub_url = self.hub_url
-        if api_key:
-            ensure_secure_for_key(hub_url)
         model_id = _model_uuid(self.uri)
         url = f"{hub_url}/api/models/{model_id}/transcribe"
 
@@ -357,7 +528,7 @@ class Model:
         headers: dict,
     ) -> TranscriptResult:
         try:
-            response = httpx.post(
+            response = pooled_post(
                 url,
                 files={"file": (filename, stream)},
                 data=data,
@@ -383,8 +554,8 @@ class Model:
             duration_s=_coerce_float(result.get("duration_s", 0.0)),
             billed_seconds=int(result.get("billed_seconds", 0) or 0),
             truncated=bool(result.get("truncated", False)),
-            charged=_coerce_float(result.get("charged", 0.0)),
-            balance=_coerce_float(result.get("balance", 0.0)),
+            charged=_extract_charged(result),
+            balance=_extract_balance(result, response),
         )
 
     def __repr__(self) -> str:

@@ -10,17 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
+import ipaddress
 import os
 import ssl
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from zakuro.auth.frame import STAT_UNAUTHORIZED
 from zakuro.errors import load_reply, mark_remote
+from zakuro.processors._gpu_guard import refuse_if_too_few_gpus
 from zakuro.processors._payload import build_execute_payload
 from zakuro.processors.base import Processor, ProcessorConfig
+from zakuro.security import InsecureTransportError
 from zakuro.wire.keys import wrap_payload
+from zakuro.worker.posture import payload_cap_or_default
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
@@ -35,8 +41,90 @@ STAT_PROTOCOL_ERROR = 2
 
 ALPN = ["zk-worker"]
 DEFAULT_PORT = 4433
-_IDLE_TIMEOUT_S = 5.0
+_DEFAULT_IDLE_TIMEOUT_S = 60.0
 _RECONNECT_HANDSHAKE_TIMEOUT_S = 2.0
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+class QuicPostSendError(ConnectionError):
+    """Transport failure after a QUIC request frame was already transmitted.
+
+    Subclasses ``ConnectionError`` while signalling to :class:`QuicProcessor`
+    and :class:`~zakuro.adaptive.AdaptiveCompute` (ZAK-0014) that the worker
+    may already be executing the call and retrying risks double-execution.
+    """
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _insecure_quic_allowed() -> bool:
+    return os.environ.get("ZAKURO_INSECURE_QUIC", "").strip().lower() in _TRUE_VALUES
+
+
+def _resolve_quic_tls_settings(
+    host: str,
+    processor_options: dict[str, Any] | None = None,
+) -> tuple[int, str | None]:
+    """Return ``(verify_mode, cafile)`` for a QUIC dial to *host*.
+
+    Defaults to ``ssl.CERT_REQUIRED`` for all non-loopback hosts so remote
+    workers are verified against system / configured / mTLS CAs and a MITM
+    cannot impersonate a worker or inject malicious cloudpickle replies.
+    ``ssl.CERT_NONE`` is permitted only for loopback self-signed workers (when
+    no mTLS/CA/``verify_tls=True`` is configured) or when explicitly opted in
+    via ``ZAKURO_INSECURE_QUIC=1`` (or ``processor_options={"verify_tls": False}``).
+    """
+    opts = processor_options or {}
+    if os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip():
+        return ssl.CERT_REQUIRED, None
+    cafile = os.environ.get("ZAKURO_QUIC_CA_FILE", "").strip() or opts.get("cafile") or None
+    if cafile:
+        return ssl.CERT_REQUIRED, str(cafile)
+    verify_opt = opts.get("verify_tls")
+    if verify_opt is True:
+        return ssl.CERT_REQUIRED, None
+    if _is_loopback_host(host):
+        return ssl.CERT_NONE, None
+    if _insecure_quic_allowed() or verify_opt is False:
+        return ssl.CERT_NONE, None
+    return ssl.CERT_REQUIRED, None
+
+
+def _ensure_safe_for_token(host: str, tls_verified: bool) -> None:
+    """Refuse to send a bearer JWT over unverified TLS to a non-loopback peer."""
+    if tls_verified or _is_loopback_host(host):
+        return
+    raise InsecureTransportError(
+        f"Refusing to send auth token over unverified QUIC TLS to {host!r}. "
+        "Configure trusted TLS certificates, ZAKURO_QUIC_CA_FILE, or "
+        "ZAKURO_CLIENT_CERT_DIR instead of disabling certificate verification."
+    )
+
+
+def _idle_timeout_s() -> float:
+    raw = os.environ.get("ZAKURO_QUIC_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            if val > 0:
+                return val
+    return _IDLE_TIMEOUT_S
+
+
+_IDLE_TIMEOUT_S = _DEFAULT_IDLE_TIMEOUT_S
+_IDLE_TIMEOUT_S = _idle_timeout_s()
 
 
 # --------------------------------------------------------------------------- #
@@ -80,32 +168,46 @@ def _auth_token() -> bytes:
     return token if len(token) <= 0xFFFF else b""
 
 
-def _pool_key(host: str, port: int) -> tuple[object, ...]:
+def _pool_key(
+    host: str,
+    port: int,
+    *,
+    verify_mode: int | None = None,
+    cafile: str | None = None,
+) -> tuple[object, ...]:
     cert_dir = os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None
     loop_id = id(asyncio.get_running_loop())
-    return (os.getpid(), loop_id, host, port, cert_dir)
+    return (os.getpid(), loop_id, host, port, cert_dir, verify_mode, cafile)
 
 
 def _ensure_loop() -> asyncio.AbstractEventLoop:
     global _loop, _loop_thread
     with _loop_lock:
         if _loop is None or _loop.is_closed() or not _loop.is_running():
-            _loop = asyncio.new_event_loop()
+            loop = asyncio.new_event_loop()
+            started = threading.Event()
+            loop.call_soon(started.set)
 
-            def _run() -> None:
-                assert _loop is not None
-                asyncio.set_event_loop(_loop)
-                _loop.run_forever()
+            def _run(target_loop: asyncio.AbstractEventLoop = loop) -> None:
+                asyncio.set_event_loop(target_loop)
+                target_loop.run_forever()
 
-            _loop_thread = threading.Thread(target=_run, daemon=True, name="zakuro-quic-loop")
-            _loop_thread.start()
-    return _loop
+            thread = threading.Thread(target=_run, daemon=True, name="zakuro-quic-loop")
+            thread.start()
+            started.wait()
+            _loop = loop
+            _loop_thread = thread
+        return _loop
 
 
 def _run_sync(coro: Any, timeout: float | None = None) -> Any:
     loop = _ensure_loop()
     fut = asyncio.run_coroutine_threadsafe(coro, loop)
-    return fut.result(timeout=timeout)
+    try:
+        return fut.result(timeout=timeout)
+    except (TimeoutError, concurrent.futures.TimeoutError):
+        fut.cancel()
+        raise
 
 
 async def _async_close_all() -> None:
@@ -113,7 +215,11 @@ async def _async_close_all() -> None:
     keys = [k for k in list(_pool) if len(k) > 1 and k[1] == loop_id]
     entries = [_pool.pop(k) for k in keys]
     for k in keys:
-        _connect_locks.pop(k, None)
+        # Leave any lock currently held by an in-flight dial in place so
+        # concurrent _async_connect callers serialize cleanly on the same Lock.
+        lock = _connect_locks.get(k)
+        if lock is not None and not lock.locked():
+            _connect_locks.pop(k, None)
     for cm, _proto in entries:
         with contextlib.suppress(Exception):
             await cm.__aexit__(None, None, None)
@@ -139,12 +245,6 @@ atexit.register(close_all)
 # --------------------------------------------------------------------------- #
 
 
-class WorkerQuicClientProtocol:
-    """Lazy imports for aioquic; constructed only when the module is used."""
-
-    __slots__ = ()
-
-
 def _build_client_protocol_class() -> type:
     from aioquic.asyncio import QuicConnectionProtocol
     from aioquic.quic.events import (
@@ -161,6 +261,14 @@ def _build_client_protocol_class() -> type:
             self._token = _auth_token()
             self._zk_closed = False
             self._on_close: Callable[[], None] | None = None
+            self._tls_verified: bool = True
+            self._peer_host: str = ""
+
+        def _fail_stream(self, stream_id: int, exc: Exception) -> None:
+            self._bufs.pop(stream_id, None)
+            fut = self._pending.pop(stream_id, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
 
         def _fail_all(self, reason: str) -> None:
             self._zk_closed = True
@@ -169,6 +277,7 @@ def _build_client_protocol_class() -> type:
                 if not fut.done():
                     fut.set_exception(err)
             self._pending.clear()
+            self._bufs.clear()
             if self._on_close is not None:
                 cb = self._on_close
                 self._on_close = None
@@ -180,17 +289,49 @@ def _build_client_protocol_class() -> type:
 
         def quic_event_received(self, event: Any) -> None:  # noqa: D401
             if isinstance(event, StreamDataReceived):
-                buf = self._bufs.setdefault(event.stream_id, bytearray())
-                buf.extend(event.data)
-                if len(buf) < 5:
+                sid = event.stream_id
+                if sid not in self._pending:
+                    self._bufs.pop(sid, None)
                     return
+                buf = self._bufs.setdefault(sid, bytearray())
+                data = event.data
+                end_stream = bool(getattr(event, "end_stream", False))
+                if len(buf) < 5:
+                    if len(buf) + len(data) < 5:
+                        buf.extend(data)
+                        if end_stream:
+                            self._fail_stream(
+                                sid, QuicPostSendError("Truncated QUIC response stream")
+                            )
+                        return
+                    need_hdr = 5 - len(buf)
+                    buf.extend(data[:need_hdr])
+                    rest = data[need_hdr:]
+                else:
+                    rest = data
                 expected = int.from_bytes(buf[1:5], "big")
+                limit = payload_cap_or_default()
+                if expected > limit:
+                    stop_fn = getattr(self._quic, "stop_stream", None)
+                    if callable(stop_fn):
+                        with contextlib.suppress(Exception):
+                            stop_fn(sid, 0)
+                    self._fail_stream(
+                        sid,
+                        QuicPostSendError(f"QUIC response payload {expected} exceeds cap {limit}"),
+                    )
+                    return
+                remaining = (5 + expected) - len(buf)
+                if remaining > 0 and rest:
+                    buf.extend(rest[:remaining])
                 if len(buf) < 5 + expected:
+                    if end_stream:
+                        self._fail_stream(sid, QuicPostSendError("Truncated QUIC response stream"))
                     return
                 status = buf[0]
                 payload = bytes(buf[5 : 5 + expected])
-                self._bufs.pop(event.stream_id, None)
-                fut = self._pending.pop(event.stream_id, None)
+                self._bufs.pop(sid, None)
+                fut = self._pending.pop(sid, None)
                 if fut is not None and not fut.done():
                     fut.set_result((status, payload))
             elif isinstance(event, ConnectionTerminated):
@@ -198,13 +339,10 @@ def _build_client_protocol_class() -> type:
                 self._fail_all(reason)
             elif isinstance(event, StreamReset):
                 # Reset fails only the affected stream when identifiable.
-                sid = getattr(event, "stream_id", None)
-                err = ConnectionError("QUIC stream reset")
-                if sid is not None and sid in self._pending:
-                    fut = self._pending.pop(sid)
-                    self._bufs.pop(sid, None)
-                    if not fut.done():
-                        fut.set_exception(err)
+                reset_sid = getattr(event, "stream_id", None)
+                err = QuicPostSendError("QUIC stream reset")
+                if reset_sid is not None and reset_sid in self._pending:
+                    self._fail_stream(reset_sid, err)
                 else:
                     self._fail_all("QUIC stream reset")
 
@@ -217,19 +355,33 @@ def _build_client_protocol_class() -> type:
         ) -> tuple[int, bytes]:
             if self._zk_closed:
                 raise ConnectionError("QUIC connection is closed")
-            stream_id = self._quic.get_next_available_stream_id(is_unidirectional=False)
-            fut: asyncio.Future = asyncio.get_event_loop().create_future()
-            self._pending[stream_id] = fut
             active_token = self._token if token is None else token
             if active_token:
+                _ensure_safe_for_token(
+                    getattr(self, "_peer_host", ""),
+                    getattr(self, "_tls_verified", True),
+                )
                 # Bearer JWT for workers running with ZAKURO_AUTH_REQUIRED=1:
                 # high bit of the opcode + a length-prefixed token (see zakuro.auth.frame).
                 op |= 0x80
                 payload = len(active_token).to_bytes(2, "big") + active_token + payload
-            frame = bytes([op]) + len(payload).to_bytes(4, "big") + payload
-            self._quic.send_stream_data(stream_id, frame, end_stream=True)
-            self.transmit()
-            return cast("tuple[int, bytes]", await fut)
+            stream_id = self._quic.get_next_available_stream_id(is_unidirectional=False)
+            fut: asyncio.Future = asyncio.get_running_loop().create_future()
+            self._pending[stream_id] = fut
+            sent = False
+            try:
+                frame = bytes([op]) + len(payload).to_bytes(4, "big") + payload
+                self._quic.send_stream_data(stream_id, frame, end_stream=True)
+                self.transmit()
+                sent = True
+                return cast("tuple[int, bytes]", await fut)
+            except (ConnectionError, OSError) as exc:
+                if sent and not isinstance(exc, (QuicPostSendError, TimeoutError)):
+                    raise QuicPostSendError(str(exc)) from exc
+                raise
+            finally:
+                self._pending.pop(stream_id, None)
+                self._bufs.pop(stream_id, None)
 
     return _Client
 
@@ -280,47 +432,48 @@ class QuicProcessor(Processor):
     def connect(self) -> None:
         if self._connected:
             return
-        # Fast path: reuse an already-live pooled connection on the shared loop
-        # without paying an extra cross-thread asyncio round-trip per RPC.
-        loop = _ensure_loop()
-        cert_dir = os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None
-        key: tuple[object, ...] = (
-            os.getpid(),
-            id(loop),
-            self._config.host,
-            self._config.port,
-            cert_dir,
-        )
-        entry = _pool.get(key)
-        if entry is not None:
-            cm, proto = entry
-            if not getattr(proto, "_zk_closed", False):
-                self._cm = cm
-                self._protocol = proto
-                self._pool_key = key
-                self._connected = True
-                return
         _run_sync(self._async_connect())
         self._connected = True
+        try:
+            refuse_if_too_few_gpus(
+                "quic",
+                self._config,
+                self._compute.gpus,
+                self.info,
+                propagate=(InsecureTransportError,),
+            )
+        except Exception:
+            self.disconnect()
+            raise
 
-    async def _async_dial(self, key: tuple[object, ...], *, idle_timeout: float) -> tuple[Any, Any]:
-        from aioquic.asyncio import connect
+    def _build_quic_config(self, *, idle_timeout: float) -> Any:
         from aioquic.quic.configuration import QuicConfiguration
 
         from zakuro.client_tls import apply_quic_client_tls
 
+        verify_mode, cafile = _resolve_quic_tls_settings(
+            self._config.host,
+            getattr(self._compute, "processor_options", None),
+        )
         config = QuicConfiguration(
             is_client=True,
             alpn_protocols=ALPN,
-            verify_mode=ssl.CERT_NONE,
-            # Default aioquic idle timeout is very long (30–60 s). For a
-            # distributed-compute pool, 5 s is plenty — anything longer is
-            # an unrecoverable failure and the caller would rather see
-            # ConnectionError quickly so the allocator can route around it.
+            verify_mode=verify_mode,
             idle_timeout=idle_timeout,
         )
-        # Opt-in mTLS (ZAKURO_CLIENT_CERT_DIR); no-op when unset.
+        if cafile is not None:
+            config.load_verify_locations(cafile=cafile)
+        # Opt-in mTLS (ZAKURO_CLIENT_CERT_DIR); overrides verify_mode to CERT_REQUIRED.
         apply_quic_client_tls(config)
+        return config
+
+    async def _async_dial(self, key: tuple[object, ...], *, idle_timeout: float) -> tuple[Any, Any]:
+        from aioquic.asyncio import connect
+
+        config = self._build_quic_config(idle_timeout=idle_timeout)
+        tls_verified = config.verify_mode == ssl.CERT_REQUIRED
+        if _auth_token():
+            _ensure_safe_for_token(self._config.host, tls_verified)
         cm = connect(
             self._config.host,
             self._config.port,
@@ -328,14 +481,20 @@ class QuicProcessor(Processor):
             create_protocol=_client_protocol_class(),
         )
         proto: Any = await cm.__aenter__()
+        proto._tls_verified = tls_verified
+        proto._peer_host = self._config.host
 
         def _evict() -> None:
             current = _pool.get(key)
             if current is not None and current[1] is proto:
                 _pool.pop(key, None)
 
+        displaced = _pool.get(key)
         proto._on_close = _evict
         _pool[key] = (cm, proto)
+        if displaced is not None and displaced[1] is not proto:
+            with contextlib.suppress(Exception):
+                await displaced[0].__aexit__(None, None, None)
         return cm, proto
 
     async def _async_connect(
@@ -343,10 +502,20 @@ class QuicProcessor(Processor):
         *,
         force_new: bool = False,
         stale_protocol: Any = None,
-        idle_timeout: float = _IDLE_TIMEOUT_S,
+        idle_timeout: float | None = None,
     ) -> None:
-        key = _pool_key(self._config.host, self._config.port)
+        verify_mode, cafile = _resolve_quic_tls_settings(
+            self._config.host,
+            getattr(self._compute, "processor_options", None),
+        )
+        key = _pool_key(
+            self._config.host,
+            self._config.port,
+            verify_mode=verify_mode,
+            cafile=cafile,
+        )
         lock = _connect_locks.setdefault(key, asyncio.Lock())
+        effective_idle = _idle_timeout_s() if idle_timeout is None else idle_timeout
         async with lock:
             entry = _pool.get(key)
             if entry is not None:
@@ -363,7 +532,7 @@ class QuicProcessor(Processor):
                 with contextlib.suppress(Exception):
                     await cm.__aexit__(None, None, None)
 
-            cm, proto = await self._async_dial(key, idle_timeout=idle_timeout)
+            cm, proto = await self._async_dial(key, idle_timeout=effective_idle)
             self._cm = cm
             self._protocol = proto
             self._pool_key = key
@@ -403,21 +572,26 @@ class QuicProcessor(Processor):
         """
         if not self._connected or self._protocol is None:
             raise RuntimeError("QuicProcessor not connected; use as a context manager.")
-        payload = wrap_payload(payload)
         token = _auth_token()
         try:
+            # Wrap per send attempt so ZAKURO_WIRE=v2 retries carry a fresh
+            # job_id nonce + issued_at_ms timestamp instead of hitting replay.
             return cast(
                 "tuple[int, bytes]",
-                _run_sync(self._protocol.request(OP_EXECUTE, payload, token=token)),
+                _run_sync(self._protocol.request(OP_EXECUTE, wrap_payload(payload), token=token)),
             )
-        except (ConnectionError, OSError, RuntimeError) as first_exc:
+        except (ConnectionError, OSError) as first_exc:
+            if isinstance(first_exc, (TimeoutError, QuicPostSendError)):
+                # Per ZAK-0014, never retry once the OP_EXECUTE frame has been
+                # transmitted (or timed out awaiting a reply).
+                raise
             if not self._reconnect():
                 # Propagate the original failure — caller can decide what
                 # to do. Reconnect attempt itself logs via Worker / Adaptive.
                 raise first_exc
             return cast(
                 "tuple[int, bytes]",
-                _run_sync(self._protocol.request(OP_EXECUTE, payload, token=token)),
+                _run_sync(self._protocol.request(OP_EXECUTE, wrap_payload(payload), token=token)),
             )
 
     def execute(
@@ -435,6 +609,11 @@ class QuicProcessor(Processor):
         if status == STAT_USER_ERROR:
             # Raised by the remote code, not by reaching it: never retried.
             raise mark_remote(load_reply(body))
+        if status == STAT_UNAUTHORIZED:
+            detail = body.decode(errors="replace").strip()
+            raise RuntimeError(
+                f"QUIC protocol error (unauthorized): {detail or 'worker rejected credentials'}"
+            )
         raise RuntimeError(f"QUIC protocol error from worker: {body.decode(errors='replace')}")
 
     def execute_payload(self, payload: bytes, extra_headers: dict[str, str] | None = None) -> bytes:
@@ -447,6 +626,11 @@ class QuicProcessor(Processor):
         status, body = self._request_execute(payload)
         if status in (STAT_OK, STAT_USER_ERROR):
             return body
+        if status == STAT_UNAUTHORIZED:
+            detail = body.decode(errors="replace").strip()
+            raise RuntimeError(
+                f"QUIC protocol error (unauthorized): {detail or 'worker rejected credentials'}"
+            )
         raise RuntimeError(f"QUIC protocol error from worker: {body.decode(errors='replace')}")
 
     def _reconnect(self) -> bool:
@@ -459,7 +643,7 @@ class QuicProcessor(Processor):
                 self._async_connect(
                     force_new=True,
                     stale_protocol=stale,
-                    idle_timeout=_RECONNECT_HANDSHAKE_TIMEOUT_S,
+                    idle_timeout=_idle_timeout_s(),
                 ),
                 timeout=_RECONNECT_HANDSHAKE_TIMEOUT_S + 1.0,
             )

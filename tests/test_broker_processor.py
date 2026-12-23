@@ -8,6 +8,7 @@ interprets the broker's status codes and headers.
 from __future__ import annotations
 
 import json
+import sys
 
 import cloudpickle
 import httpx
@@ -165,6 +166,7 @@ class TestExecute:
             "memory_bytes": 2 * 1024**3,
             "gpus": 1,
             "estimated_duration_secs": 12.5,
+            "python": f"{sys.version_info.major}.{sys.version_info.minor}",
             "budget": 525.0,
             "strategy": "cheapest",
             "remote_only": True,

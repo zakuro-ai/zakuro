@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from zakuro._net import format_url
 from zakuro.processors.base import Processor, ProcessorConfig
 
 if TYPE_CHECKING:
@@ -151,7 +152,7 @@ class ProcessorRegistry:
         default_scheme = best_cls.schemes[0]
         default_port = ProcessorConfig._default_port(default_scheme)
         host = compute.host or "localhost"
-        default_uri = f"{default_scheme}://{host}:{default_port}"
+        default_uri = format_url(default_scheme, host, default_port)
 
         return self.get(default_uri, compute)
 

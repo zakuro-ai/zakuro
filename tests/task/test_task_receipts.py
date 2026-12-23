@@ -113,6 +113,7 @@ def test_receipts_collected_from_headers_at_zero_extra_requests(monkeypatch) -> 
             return httpx.Response(200, content=_results_frame(spec["ids"]), headers=spec["headers"])
 
     monkeypatch.setenv("ZAKURO_API_KEY", "k-test")
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
     monkeypatch.setattr(httpx, "Client", FakeClient)
 
     task = zk.Task()
@@ -209,6 +210,7 @@ def test_run_reconcile_requests_and_includes_verified_receipts(monkeypatch) -> N
             )
 
     monkeypatch.setenv("ZAKURO_API_KEY", "k-test")
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
     monkeypatch.setattr(httpx, "Client", FakeClient)
     monkeypatch.setattr(task_mod, "dashboard_balance", lambda *_a, **_k: balances.pop(0))
     monkeypatch.setattr(task_mod, "settled_balance", lambda *_a, **_k: balances.pop(0))
@@ -224,3 +226,121 @@ def test_run_reconcile_requests_and_includes_verified_receipts(monkeypatch) -> N
     assert "1 receipt(s)" in str(task.reconciliation)
     assert zk.verify_receipt(task.receipts()[0], public_key=raw_pub).ok
     assert task.receipts()[0].receipt_hash == doc["receipt_hash"]
+
+
+def test_pinned_keys_stat_cache_hits_and_invalidates_on_edit_or_delete(
+    monkeypatch, tmp_path
+) -> None:
+    import os
+    from pathlib import Path
+
+    from zakuro import receipts as rec_mod
+
+    rec_mod.reset_cache()
+    priv1 = Ed25519PrivateKey.generate()
+    priv2 = Ed25519PrivateKey.generate()
+    _, doc1, pub1 = _make_signed_receipt(priv1)
+    _, doc2, pub2 = _make_signed_receipt(priv2)
+    pub1_b64 = base64.b64encode(pub1).decode("ascii")
+    pub2_b64 = base64.b64encode(pub2).decode("ascii")
+
+    pin_file = tmp_path / "receipt_pubkeys.json"
+    pin_file.write_text(json.dumps({"keys": [{"pubkey": pub1_b64}]}), encoding="utf-8")
+
+    reads = {"n": 0}
+    orig_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self == pin_file:
+            reads["n"] += 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    try:
+        for _ in range(10):
+            res = zk.verify_receipt(doc1, pin_dir=tmp_path)
+            assert res.ok and res.key_source == "pinned"
+        assert reads["n"] == 1
+
+        # Editing the pin file invalidates the stat cache immediately.
+        pin_file.write_text(
+            json.dumps({"keys": [{"pubkey": pub1_b64}, {"pubkey": pub2_b64}]}),
+            encoding="utf-8",
+        )
+        st = pin_file.stat()
+        os.utime(pin_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        res2 = zk.verify_receipt(doc2, pin_dir=tmp_path)
+        assert res2.ok and res2.key_source == "pinned"
+        assert reads["n"] == 2
+
+        # Removing the pin file invalidates the cache immediately.
+        pin_file.unlink()
+        assert rec_mod._load_pinned_keys(tmp_path) == []
+    finally:
+        rec_mod.reset_cache()
+
+
+def test_hub_pubkey_ttl_cache_rotation_and_cooldown_against_forged_kid_storm(
+    monkeypatch, tmp_path
+) -> None:
+    from zakuro import receipts as rec_mod
+    from zakuro.processors import _http_pool
+
+    rec_mod.reset_cache()
+    now = [1000.0]
+    monkeypatch.setattr(rec_mod.time, "monotonic", lambda: now[0])
+
+    priv_old = Ed25519PrivateKey.generate()
+    priv_new = Ed25519PrivateKey.generate()
+    priv_forged = Ed25519PrivateKey.generate()
+    _, doc_old, pub_old = _make_signed_receipt(priv_old)
+    _, doc_new, pub_new = _make_signed_receipt(priv_new)
+    _, doc_forged, _ = _make_signed_receipt(priv_forged)
+
+    pub_old_b64 = base64.b64encode(pub_old).decode("ascii")
+    pub_new_b64 = base64.b64encode(pub_new).decode("ascii")
+    served_keys = [[{"pubkey": pub_old_b64}]]
+    gets: list[str] = []
+
+    def fake_pooled_get(url: str, **kwargs: object) -> httpx.Response:
+        gets.append(url)
+        return httpx.Response(200, json={"keys": served_keys[0]})
+
+    monkeypatch.setattr(_http_pool, "pooled_get", fake_pooled_get)
+    hub = "https://hub.example.test"
+    try:
+        # 20 consecutive verifications against the Hub make only 1 HTTP GET.
+        for _ in range(20):
+            res = zk.verify_receipt(doc_old, hub_url=hub, pin_dir=tmp_path)
+            assert res.ok and res.key_source == "fetched"
+        assert len(gets) == 1
+
+        # Hub rotates key: unknown kid triggers ONE forced refresh and succeeds immediately.
+        served_keys[0] = [{"pubkey": pub_old_b64}, {"pubkey": pub_new_b64}]
+        rot_res = zk.verify_receipt(doc_new, hub_url=hub, pin_dir=tmp_path)
+        assert rot_res.ok and rot_res.key_source == "fetched"
+        assert len(gets) == 2
+
+        # Subsequent verifications with the rotated key hit the updated cache (0 extra GETs).
+        for _ in range(10):
+            assert zk.verify_receipt(doc_new, hub_url=hub, pin_dir=tmp_path).ok
+        assert len(gets) == 2
+
+        # Forged unknown kid storm within cooldown window triggers 0 extra GETs.
+        for _ in range(25):
+            bad = zk.verify_receipt(doc_forged, hub_url=hub, pin_dir=tmp_path)
+            assert not bad and "not in the key set" in (bad.error or "")
+        assert len(gets) == 2
+
+        # Past refresh cooldown: at most ONE forced refresh happens, then cooldown gates again.
+        now[0] += rec_mod._HUB_KEY_REFRESH_COOLDOWN_SECONDS + 1.0
+        for _ in range(10):
+            assert not zk.verify_receipt(doc_forged, hub_url=hub, pin_dir=tmp_path).ok
+        assert len(gets) == 3
+
+        # Past full TTL (300s): normal cache expiry refetches.
+        now[0] += rec_mod._HUB_KEY_CACHE_TTL_SECONDS + 1.0
+        assert zk.verify_receipt(doc_new, hub_url=hub, pin_dir=tmp_path).ok
+        assert len(gets) == 4
+    finally:
+        rec_mod.reset_cache()

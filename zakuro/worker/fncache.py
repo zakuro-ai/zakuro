@@ -45,7 +45,10 @@ _misses = 0
 
 
 def _enabled() -> bool:
-    return os.environ.get("ZAKURO_FN_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get("ZAKURO_FN_CACHE")
+    if not raw:
+        return False
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -96,6 +99,8 @@ class _CachingUnpickler(pickle.Unpickler):
 
 def loads_payload(payload: bytes) -> Any:
     """Unpickle an ``/execute`` body, loading its function through the cache."""
+    if not _enabled():
+        return pickle.loads(payload)
     return _CachingUnpickler(io.BytesIO(payload)).load()
 
 

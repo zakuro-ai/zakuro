@@ -3,7 +3,8 @@
 Order of precedence:
     1. an explicit ``url`` argument,
     2. the ``ZAKURO_API_URL`` environment variable,
-    3. ``ZAKURO_ENV`` (``staging``/``stg`` -> staging, ``production``/``prod`` -> prod),
+    3. ``ZAKURO_ENV`` (``staging``/``stg``/``stage`` -> staging, ``production``/``prod`` -> prod,
+       ``lab`` -> configured ``Config.hub_url`` if customized else ``http://localhost:8000``),
     4. the configured ``Config.hub_url`` (``ZAKURO_HUB_URL`` / config file),
        which defaults to production.
 """
@@ -14,12 +15,15 @@ import os
 
 PROD_API_URL = "https://hub.zakuro-ai.com"
 STAGING_API_URL = "https://stg.api.zakuro-ai.com"
+LAB_API_URL = "http://localhost:8000"
 
 _ENV_URLS = {
     "prod": PROD_API_URL,
     "production": PROD_API_URL,
     "stg": STAGING_API_URL,
     "staging": STAGING_API_URL,
+    "stage": STAGING_API_URL,
+    "lab": LAB_API_URL,
 }
 
 
@@ -31,6 +35,13 @@ def resolve_hub_url(url: str | None = None) -> str:
     if env_url:
         return env_url.rstrip("/")
     env_name = (os.environ.get("ZAKURO_ENV") or "").strip().lower()
+    if env_name == "lab":
+        from zakuro.config import Config
+
+        configured = (Config.load().hub_url or "").strip().rstrip("/")
+        if configured and configured != PROD_API_URL:
+            return configured
+        return LAB_API_URL
     if env_name in _ENV_URLS:
         return _ENV_URLS[env_name]
 

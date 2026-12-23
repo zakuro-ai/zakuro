@@ -9,9 +9,11 @@ dependency is needed). The key is never logged and never appears in error text.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -30,16 +32,32 @@ from zakuro.wire import (
 
 _HKDF_SALT = b"zakuro-wire-v1"
 _HMAC_KEY_LENGTH = 32
+_DERIVED_KEY_CACHE_MAX = 1024
 DEFAULT_TENANT_ID = "default"
+
+_master_key_lock = threading.Lock()
+# Cached ((source_tag, value_or_path, st_ino, st_mtime_ns, st_size), key_bytes)
+_master_key_cache: tuple[tuple[str, str, int, int, int], bytes] | None = None
 
 
 class WireKeyError(WireError):
     """The HMAC master key is missing or misconfigured."""
 
 
+def clear_key_caches() -> None:
+    """Clear the cached master key and derived per-tenant HMAC keys."""
+    global _master_key_cache
+    with _master_key_lock:
+        _master_key_cache = None
+    _derive_key_cached.cache_clear()
+
+
 def wire_mode() -> str:
     """The configured ``ZAKURO_WIRE`` mode: ``"v1"``, ``"v2"``, or ``""`` (off/unknown)."""
-    mode = os.environ.get("ZAKURO_WIRE", "").strip().lower()
+    raw = os.environ.get("ZAKURO_WIRE")
+    if not raw:
+        return ""
+    mode = raw.strip().lower()
     return mode if mode in ("v1", "v2") else ""
 
 
@@ -49,48 +67,89 @@ def is_wire_strict() -> bool:
 
 
 def read_master_key() -> bytes:
-    """Read the per-mesh HMAC master key from the environment. Fails closed."""
+    """Read the per-mesh HMAC master key from the environment. Fails closed.
+
+    Stat-cached by ``(env_hex, key_file_path, st_ino, st_mtime_ns, st_size)`` so
+    large batches do not re-read disk or re-decode hex on every envelope.
+    """
+    global _master_key_cache
     hex_key = os.environ.get("ZAKURO_HMAC_KEY", "").strip()
     key_file = os.environ.get("ZAKURO_HMAC_KEY_FILE", "").strip()
     if hex_key and key_file:
         raise WireKeyError("Both ZAKURO_HMAC_KEY and ZAKURO_HMAC_KEY_FILE are set; pick one.")
-    key = b""
     if hex_key:
+        cache_key = ("env", hex_key, 0, 0, 0)
+        with _master_key_lock:
+            cached = _master_key_cache
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
         try:
             key = bytes.fromhex(hex_key)
         except ValueError:
             raise WireKeyError("ZAKURO_HMAC_KEY is not valid hex") from None
-    elif key_file:
+        if not key:
+            raise WireKeyError("HMAC master key is empty")
+        with _master_key_lock:
+            _master_key_cache = (cache_key, key)
+        return key
+    if key_file:
+        expanded = os.path.expanduser(key_file) if key_file.startswith("~") else key_file
         try:
-            key = Path(key_file).expanduser().read_bytes().strip()
+            st = os.stat(expanded)
         except OSError as exc:
             raise WireKeyError(f"could not read ZAKURO_HMAC_KEY_FILE: {exc.strerror}") from None
-    else:
-        raise WireKeyError(
-            "ZAKURO_WIRE is set but no HMAC master key configured; set ZAKURO_HMAC_KEY "
-            "or ZAKURO_HMAC_KEY_FILE."
-        )
-    if not key:
-        raise WireKeyError("HMAC master key is empty")
-    return key
+        cache_key = ("file", expanded, st.st_ino, st.st_mtime_ns, st.st_size)
+        with _master_key_lock:
+            cached = _master_key_cache
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+        try:
+            raw = Path(expanded).read_bytes()
+        except OSError as exc:
+            raise WireKeyError(f"could not read ZAKURO_HMAC_KEY_FILE: {exc.strerror}") from None
+        # Raw 32-byte binary master keys must never be .strip()-ed: ~12% of
+        # random 32-byte keys begin or end with ASCII whitespace (0x09..0x0d,
+        # 0x20). Only trim a single trailing newline from non-32-byte files
+        # (e.g. text/hex key files or editor-saved keys with a trailing LF/CRLF).
+        if len(raw) == _HMAC_KEY_LENGTH:
+            key = raw
+        elif raw.endswith(b"\r\n"):
+            key = raw[:-2]
+        elif raw.endswith(b"\n"):
+            key = raw[:-1]
+        else:
+            key = raw
+        if not key:
+            raise WireKeyError("HMAC master key is empty")
+        with _master_key_lock:
+            _master_key_cache = (cache_key, key)
+        return key
+    raise WireKeyError(
+        "ZAKURO_WIRE is set but no HMAC master key configured; set ZAKURO_HMAC_KEY "
+        "or ZAKURO_HMAC_KEY_FILE."
+    )
+
+
+@functools.lru_cache(maxsize=_DERIVED_KEY_CACHE_MAX)
+def _derive_key_cached(master_key: bytes, tenant_id: str, version: int) -> bytes:
+    prk = hmac.new(_HKDF_SALT, master_key, hashlib.sha256).digest()
+    prefix = "payload-v2:" if version == 2 else "payload:"
+    info = f"{prefix}{tenant_id}".encode()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()[:_HMAC_KEY_LENGTH]
 
 
 def derive_payload_hmac_key(*, master_key: bytes, tenant_id: str) -> bytes:
     """HKDF-SHA256 per-tenant key (RFC 5869, one 32-byte block)."""
     if not master_key:
         raise WireKeyError("master key must not be empty")
-    prk = hmac.new(_HKDF_SALT, master_key, hashlib.sha256).digest()
-    info = f"payload:{tenant_id}".encode()
-    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()[:_HMAC_KEY_LENGTH]
+    return _derive_key_cached(bytes(master_key), tenant_id, 1)
 
 
 def derive_payload_hmac_key_v2(*, master_key: bytes, tenant_id: str) -> bytes:
     """v2 per-tenant key: same HKDF, info ``payload-v2:<tenant>`` so v1/v2 MACs differ."""
     if not master_key:
         raise WireKeyError("master key must not be empty")
-    prk = hmac.new(_HKDF_SALT, master_key, hashlib.sha256).digest()
-    info = f"payload-v2:{tenant_id}".encode()
-    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()[:_HMAC_KEY_LENGTH]
+    return _derive_key_cached(bytes(master_key), tenant_id, 2)
 
 
 def sign_payload_v2(

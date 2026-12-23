@@ -8,6 +8,7 @@ from typing import Any, Generic, TypeVar
 
 import cloudpickle
 
+from zakuro._net import format_url
 from zakuro.compute import Compute
 from zakuro.errors import load_reply, mark_remote
 
@@ -55,7 +56,7 @@ class RemoteProxy(Generic[T]):
         assuming HTTP."""
         uri = self._compute.uri
         if uri is None and self._compute.host is not None:
-            uri = f"zakuro://{self._compute.host}:{self._compute.port}"
+            uri = format_url("zakuro", self._compute.host, self._compute.port)
         if uri is None:
             raise RuntimeError("RemoteProxy requires a resolved compute target (uri or host).")
         return uri
@@ -162,7 +163,7 @@ class RemoteProxy(Generic[T]):
                 user_error = exc
         try:
             payload = cloudpickle.dumps({"action": "release_instance", "instance_id": instance_id})
-            result = cloudpickle.loads(self._send(payload, "release_instance", instance_id))
+            result = load_reply(self._send(payload, "release_instance", instance_id))
             if isinstance(result, Exception):
                 logger.debug("release_instance %s failed: %s", instance_id, result)
         except Exception as exc:  # best-effort: release never raises

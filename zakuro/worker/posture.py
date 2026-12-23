@@ -57,6 +57,14 @@ def max_payload_bytes() -> int:
     return val
 
 
+def payload_cap_or_default() -> int:
+    """:func:`max_payload_bytes` at request time: a malformed cap fails closed to the default."""
+    try:
+        return max_payload_bytes()
+    except StartupConfigError:
+        return _DEFAULT_MAX_PAYLOAD
+
+
 def is_auth_required() -> bool:
     """True iff ``ZAKURO_AUTH_REQUIRED`` is truthy: ``/execute`` needs a JWT (ADR 0013)."""
     return os.environ.get("ZAKURO_AUTH_REQUIRED", "").strip().lower() in _TRUE

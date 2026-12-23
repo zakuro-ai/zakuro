@@ -154,3 +154,16 @@ def test_the_executor_uses_the_cache(cache_on):
     assert cloudpickle.loads(execute_function(payload)) == 5
     assert cloudpickle.loads(execute_function(payload)) == 5
     assert fncache.cache_info() == (1, 1)
+
+
+def test_loads_payload_uses_c_pickle_fast_path_when_disabled(monkeypatch):
+    """With ZAKURO_FN_CACHE unset, loads_payload bypasses Python _CachingUnpickler."""
+    payload = build_execute_payload(cloudpickle.dumps(_add), (10, 20), {})
+
+    class _ExplodingUnpickler:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("_CachingUnpickler must not be constructed when cache is off")
+
+    monkeypatch.setattr(fncache, "_CachingUnpickler", _ExplodingUnpickler)
+    data = fncache.loads_payload(payload)
+    assert data["func"](*data["args"], **data["kwargs"]) == 30

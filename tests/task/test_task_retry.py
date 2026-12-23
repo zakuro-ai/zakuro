@@ -188,6 +188,7 @@ def test_observed_throughput_excludes_retry_backoff_and_failed_attempts(monkeypa
             return reply
 
     fake = TimedFlaky([httpx.ConnectError("refused")])
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
     monkeypatch.setattr(httpx, "Client", fake)
     node = NodeInfo(
         endpoint="192.0.2.1:9000",

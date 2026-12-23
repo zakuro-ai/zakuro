@@ -90,6 +90,7 @@ class Recorder:
 @pytest.fixture
 def signed_in(monkeypatch):
     monkeypatch.setenv("ZAKURO_API_KEY", "k-test")
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
 
 
 def run_over(monkeypatch, nodes, replies, jobs=4, balances=None, **kw):

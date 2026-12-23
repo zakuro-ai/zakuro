@@ -64,6 +64,7 @@ def _reply(content, cost="0.5"):
 @pytest.fixture
 def secret(monkeypatch):
     monkeypatch.setattr("zakuro.mesh.api_key", lambda: "sk-SECRET-KEY")
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
 
 
 def _run(monkeypatch, task, handler):

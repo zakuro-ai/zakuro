@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import sys
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import httpx
 
+from zakuro._net import format_url
 from zakuro.errors import load_reply, mark_remote
 from zakuro.processors.base import Processor, ProcessorConfig
+from zakuro.wire.keys import wrap_payload
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
@@ -88,6 +93,65 @@ def _raise_for_broker_error(response: httpx.Response, fallback: str | None = Non
     raise BrokerError(status, message, code)
 
 
+def build_resource_requirements(compute: Compute) -> dict[str, Any]:
+    """Build the ``X-Zakuro-Requirements`` JSON dict from a ``Compute`` spec."""
+    opts = compute.processor_options or {}
+    requirements: dict[str, Any] = {
+        "cpus": compute.cpus,
+        "memory_bytes": (
+            compute.memory_bytes() if compute.memory is not None else DEFAULT_MEMORY_BYTES
+        ),
+        "gpus": compute.gpus,
+        "estimated_duration_secs": float(opts.get("estimated_duration_secs", 1.0)),
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+    }
+    if "budget" in opts and opts["budget"] is not None:
+        requirements["budget"] = float(opts["budget"])
+    if "strategy" in opts and opts["strategy"] is not None:
+        requirements["strategy"] = opts["strategy"]
+    if "remote_only" in opts and opts["remote_only"] is not None:
+        requirements["remote_only"] = bool(opts["remote_only"])
+    if "worker_type" in opts and opts["worker_type"] is not None:
+        requirements["worker_type"] = opts["worker_type"]
+    # Pin execution to a specific mesh worker/node by zc:// address (or bare
+    # name). The broker normalizes the scheme and routes the offer to the
+    # owning node, rejecting it elsewhere. Absent = normal strategy routing.
+    if opts.get("target_worker"):
+        requirements["target_worker"] = str(opts["target_worker"])
+    if opts.get("target_node"):
+        requirements["target_node"] = str(opts["target_node"])
+    if "tags" in opts and opts["tags"] is not None:
+        raw_tags = opts["tags"]
+        if isinstance(raw_tags, str):
+            requirements["tags"] = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        else:
+            requirements["tags"] = [str(t) for t in raw_tags]
+    if "min_vram_gb" in opts and opts["min_vram_gb"] is not None:
+        vram = float(opts["min_vram_gb"])
+        if not math.isfinite(vram) or vram < 0:
+            raise ValueError(
+                f"min_vram_gb must be a finite non-negative number, got {opts['min_vram_gb']!r}"
+            )
+        requirements["min_vram_gb"] = math.ceil(vram)
+    if "accel" in opts and opts["accel"] is not None:
+        requirements["accel"] = str(opts["accel"])
+    if "placement" in opts and opts["placement"] is not None:
+        requirements["placement"] = opts["placement"]
+    if "timeout_secs" in opts and opts["timeout_secs"] is not None:
+        requirements["timeout_secs"] = float(opts["timeout_secs"])
+    if "egress" in opts and opts["egress"] is not None:
+        requirements["egress"] = opts["egress"]
+    return requirements
+
+
+_DEFAULT_BROKER_TIMEOUT = httpx.Timeout(
+    connect=10.0,
+    read=300.0,  # 5 min for long computations
+    write=60.0,
+    pool=10.0,
+)
+
+
 class BrokerProcessor(Processor):
     """Broker-based processor that routes through zc broker.
 
@@ -114,6 +178,8 @@ class BrokerProcessor(Processor):
     def __init__(self, config: ProcessorConfig, compute: Compute) -> None:
         super().__init__(config, compute)
         self._client: httpx.Client | None = None
+        self._timeout: httpx.Timeout = _DEFAULT_BROKER_TIMEOUT
+        self._api_key: str | None = None
         self._user_id: str | None = None
         self.last_cost: float = 0.0
         self.last_balance: float = 0.0
@@ -138,7 +204,7 @@ class BrokerProcessor(Processor):
         # refused or stalls, which reads as a dead mesh.
         from zakuro.mesh import api_key as _load_api_key
 
-        self._api_key: str | None = _load_api_key()
+        self._api_key = _load_api_key()
 
         # Determine user_id:
         # 1. processor_options["user_id"] if set
@@ -160,8 +226,8 @@ class BrokerProcessor(Processor):
             user_id = os.environ.get("ZAKURO_USER", os.environ.get("USER", "anonymous"))
         self._user_id = user_id
 
-        # Build broker URL
-        broker_url = f"http://{self._config.host}:{self._config.port}"
+        # Build broker URL (IPv6-safe bracketing)
+        broker_url = format_url("http", self._config.host, self._config.port)
 
         # Set default headers: prefer Bearer auth, fallback to X-Zakuro-User
         headers = {}
@@ -185,12 +251,7 @@ class BrokerProcessor(Processor):
             broker_url,
             headers,
             proxy_for(str(self._config.host)),
-            httpx.Timeout(
-                connect=10.0,
-                read=300.0,  # 5 min for long computations
-                write=60.0,
-                pool=10.0,
-            ),
+            self._timeout,
         )
         self._connected = True
 
@@ -206,33 +267,7 @@ class BrokerProcessor(Processor):
         an instance is placed against the same spec its caller asked for --
         `Compute(gpus=1)` must mean the same thing for a class as a function.
         """
-        opts = self._compute.processor_options or {}
-        requirements: dict[str, Any] = {
-            "cpus": self._compute.cpus,
-            "memory_bytes": (
-                self._compute.memory_bytes()
-                if self._compute.memory is not None
-                else DEFAULT_MEMORY_BYTES
-            ),
-            "gpus": self._compute.gpus,
-            "estimated_duration_secs": opts.get("estimated_duration_secs", 1.0),
-        }
-        if "budget" in opts:
-            requirements["budget"] = float(opts["budget"])
-        if "strategy" in opts:
-            requirements["strategy"] = opts["strategy"]
-        if "remote_only" in opts:
-            requirements["remote_only"] = bool(opts["remote_only"])
-        if "worker_type" in opts:
-            requirements["worker_type"] = opts["worker_type"]
-        # Pin execution to a specific mesh worker/node by zc:// address (or bare
-        # name). The broker normalizes the scheme and routes the offer to the
-        # owning node, rejecting it elsewhere. Absent = normal strategy routing.
-        if opts.get("target_worker"):
-            requirements["target_worker"] = str(opts["target_worker"])
-        if opts.get("target_node"):
-            requirements["target_node"] = str(opts["target_node"])
-        return requirements
+        return build_resource_requirements(self._compute)
 
     def execute_payload(self, payload: bytes, extra_headers: dict[str, str] | None = None) -> bytes:
         """Send a pre-serialized request through the broker, for `@cls`.
@@ -257,7 +292,12 @@ class BrokerProcessor(Processor):
         if extra_headers:
             headers.update(extra_headers)
 
-        response = self._client.post("/execute", content=payload, headers=headers)
+        response = self._client.post(
+            "/execute",
+            content=wrap_payload(payload),
+            headers=headers,
+            timeout=self._timeout,
+        )
         # Same mapping as `execute`: the broker's own message when it sent one.
         _raise_for_broker_error(
             response,
@@ -299,7 +339,7 @@ class BrokerProcessor(Processor):
         # function, which a worker can cache by hash.
         from zakuro.processors._payload import build_execute_payload
 
-        payload = build_execute_payload(func_bytes, args, kwargs)
+        payload = wrap_payload(build_execute_payload(func_bytes, args, kwargs))
 
         # Build requirements header from compute spec + processor_options overrides
         requirements = self._requirements()
@@ -318,6 +358,7 @@ class BrokerProcessor(Processor):
             "/execute",
             content=payload,
             headers=req_headers,
+            timeout=self._timeout,
         )
 
         # Check for errors (the broker's own message wins over a generic one)
@@ -353,8 +394,14 @@ class BrokerProcessor(Processor):
 
         return result
 
-    def get_balance(self) -> dict[str, Any]:
+    def get_balance(self, user_id: str | None = None) -> dict[str, Any]:
         """Get current balance (yen).
+
+        Args:
+            user_id: Optional explicit user id. Defaults to the user resolved at
+                connect time; when a locally inferred id receives 403 (e.g. an
+                opaque device key), queries ``GET /me`` to resolve the
+                authoritative user id and retries once.
 
         Returns:
             Dict with user_id, balance, total_spent, rate_limit
@@ -362,16 +409,47 @@ class BrokerProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected.")
 
-        response = self._client.get(f"/balance/{self._user_id}")
+        target_user = user_id or self._user_id
+        if not target_user:
+            me = self.whoami()
+            resolved = me.get("user_id")
+            if not resolved:
+                raise RuntimeError("Could not resolve user_id from broker /me")
+            target_user = str(resolved)
+            self._user_id = target_user
+
+        response = self._client.get(f"/balance/{target_user}", timeout=self._timeout)
+        if response.status_code == 403 and user_id is None:
+            me_resp = self._client.get("/me", timeout=self._timeout)
+            if me_resp.status_code == 200:
+                try:
+                    me_data = me_resp.json()
+                except ValueError:
+                    me_data = None
+                resolved = me_data.get("user_id") if isinstance(me_data, dict) else None
+                if resolved and str(resolved) != target_user:
+                    self._user_id = str(resolved)
+                    response = self._client.get(f"/balance/{self._user_id}", timeout=self._timeout)
         _raise_for_broker_error(response)
         return cast("dict[str, Any]", response.json())
 
-    def add_balance(self, amount: float, description: str = "API deposit") -> dict[str, Any]:
+    def add_balance(
+        self,
+        amount: float,
+        description: str = "API deposit",
+        *,
+        api_key: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         """Add money (yen) to the account balance.
 
         Args:
             amount: Amount to add, in yen
             description: Transaction description
+            api_key: Optional API / master key sent in ``X-Api-Key`` (defaults
+                to ``ZAKURO_MASTER_KEY`` or the processor's API key).
+            user_id: Optional explicit target user id (defaults to the
+                processor's resolved user id).
 
         Returns:
             Transaction result
@@ -379,9 +457,29 @@ class BrokerProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected.")
 
+        target_user = user_id or self._user_id
+        if not target_user:
+            me = self.whoami()
+            resolved = me.get("user_id")
+            if not resolved:
+                raise RuntimeError("Could not resolve user_id from broker /me")
+            target_user = str(resolved)
+            self._user_id = target_user
+
+        headers: dict[str, str] = {}
+        key = api_key or os.environ.get("ZAKURO_MASTER_KEY") or self._api_key
+        if key:
+            if key != self._api_key:
+                from zakuro.security import ensure_secure_for_key
+
+                ensure_secure_for_key(str(self._client.base_url))
+            headers["X-Api-Key"] = key
+
         response = self._client.post(
-            f"/balance/{self._user_id}/add",
+            f"/balance/{target_user}/add",
             json={"amount": amount, "description": description},
+            headers=headers or None,
+            timeout=self._timeout,
         )
         _raise_for_broker_error(response)
         return cast("dict[str, Any]", response.json())
@@ -395,7 +493,7 @@ class BrokerProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected.")
 
-        response = self._client.get("/workers")
+        response = self._client.get("/workers", timeout=self._timeout)
         _raise_for_broker_error(response)
         return cast("list[dict[str, Any]]", response.json().get("workers", []))
 
@@ -428,6 +526,7 @@ class BrokerProcessor(Processor):
                 "gpus": gpus,
                 "estimated_duration_secs": duration_secs,
             },
+            timeout=self._timeout,
         )
         _raise_for_broker_error(response)
         return cast("dict[str, Any]", response.json())
@@ -441,7 +540,7 @@ class BrokerProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected.")
 
-        response = self._client.get("/me")
+        response = self._client.get("/me", timeout=self._timeout)
         _raise_for_broker_error(response)
         return cast("dict[str, Any]", response.json())
 
@@ -450,7 +549,7 @@ class BrokerProcessor(Processor):
         if self._client is None:
             return False
         try:
-            response = self._client.get("/health")
+            response = self._client.get("/health", timeout=self._timeout)
             return response.status_code == 200
         except httpx.HTTPError:
             return False

@@ -224,3 +224,104 @@ def test_replay_cache_bounded_expiring_threadsafe() -> None:
     for t in threads:
         t.join()
     assert wins.count(True) == 1
+
+
+def test_compute_hmac_v2_incremental_matches_reference_framed_mac() -> None:
+    import hashlib
+    import hmac
+    import struct
+
+    from zakuro.wire import V2_MAC_DOMAIN, WIRE_VERSION_V2
+
+    def reference_hmac_v2(
+        *,
+        hmac_key: bytes,
+        tenant_id: str,
+        job_id: str,
+        issued_at_ms: int,
+        callable_bytes: bytes,
+        args: bytes,
+    ) -> bytes:
+        mac = hmac.new(hmac_key, digestmod=hashlib.sha256)
+        mac.update(V2_MAC_DOMAIN)
+        for part in (
+            bytes([WIRE_VERSION_V2]),
+            tenant_id.encode("utf-8"),
+            job_id.encode("utf-8"),
+            struct.pack(">Q", issued_at_ms),
+            bytes(callable_bytes),
+            bytes(args),
+        ):
+            mac.update(struct.pack(">I", len(part)) + part)
+        return mac.digest()
+
+    key = derive_payload_hmac_key_v2(master_key=KEY, tenant_id="acme")
+    for payload in (b"", b"short", b"X" * 65536, bytearray(b"Y" * 131072)):
+        for arg_blob in (b"", b"arg-payload"):
+            got = compute_hmac_v2(
+                hmac_key=key,
+                tenant_id="acme",
+                job_id="job-ref-check",
+                issued_at_ms=VEC_ISSUED_MS,
+                callable_bytes=payload,
+                args=arg_blob,
+            )
+            want = reference_hmac_v2(
+                hmac_key=key,
+                tenant_id="acme",
+                job_id="job-ref-check",
+                issued_at_ms=VEC_ISSUED_MS,
+                callable_bytes=bytes(payload),
+                args=arg_blob,
+            )
+            assert got == want
+
+
+def test_master_key_cache_invalidates_on_file_edit_and_derived_key_lru_hits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import os
+    from pathlib import Path
+
+    from zakuro.wire import keys as wire_keys
+
+    wire_keys.clear_key_caches()
+    monkeypatch.delenv("ZAKURO_HMAC_KEY", raising=False)
+    kf = tmp_path / "hmac.key"
+    k1 = b"\x44" * 32
+    k2 = b"\x55" * 32
+    kf.write_bytes(k1)
+    monkeypatch.setenv("ZAKURO_HMAC_KEY_FILE", str(kf))
+
+    reads = {"n": 0}
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read(self: Path) -> bytes:
+        if self == kf:
+            reads["n"] += 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read)
+    try:
+        for _ in range(20):
+            assert wire_keys.read_master_key() == k1
+        assert reads["n"] == 1
+
+        # Edit file on disk -> stat (mtime/ino/size) change invalidates cache immediately.
+        kf.write_bytes(k2)
+        st = kf.stat()
+        os.utime(kf, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert wire_keys.read_master_key() == k2
+        assert reads["n"] == 2
+
+        # Derived key LRU cache hits on repeated calls and stays bounded at 1024.
+        wire_keys._derive_key_cached.cache_clear()
+        d1 = derive_payload_hmac_key_v2(master_key=k2, tenant_id="t-lru")
+        for _ in range(10):
+            assert derive_payload_hmac_key_v2(master_key=k2, tenant_id="t-lru") == d1
+        info = wire_keys._derive_key_cached.cache_info()
+        assert info.misses == 1
+        assert info.hits == 10
+        assert info.maxsize == 1024
+    finally:
+        wire_keys.clear_key_caches()

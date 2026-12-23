@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import cloudpickle
 
+from zakuro._net import format_url
 from zakuro.processors.base import Processor, ProcessorConfig
 
 if TYPE_CHECKING:
     from pyspark import SparkContext
 
     from zakuro.compute import Compute
+
+
+def _format_spark_memory(memory: str) -> str:
+    """Convert memory spec (e.g. ``'1Gi'``, ``'1GiB'``, ``'512MiB'``) to Spark format."""
+    cleaned = memory.strip().lower().replace("i", "")
+    if len(cleaned) >= 2 and cleaned.endswith("b") and cleaned[-2] in ("k", "m", "g", "t"):
+        cleaned = cleaned[:-1]
+    return cleaned
 
 
 class SparkProcessor(Processor):
@@ -84,7 +94,7 @@ class SparkProcessor(Processor):
         """Build SparkConf from Compute resources."""
         from pyspark import SparkConf
 
-        master = f"spark://{self._config.host}:{self._config.port}"
+        master = format_url("spark", self._config.host, self._config.port)
 
         conf = SparkConf()
         conf.setMaster(master)
@@ -92,12 +102,11 @@ class SparkProcessor(Processor):
 
         # Map compute resources to Spark config
         if self._compute.cpus > 0:
-            conf.set("spark.executor.cores", str(int(self._compute.cpus)))
+            conf.set("spark.executor.cores", str(max(1, int(self._compute.cpus))))
 
         if self._compute.memory:
             # Spark accepts formats like "1g", "512m"
-            memory = self._compute.memory.lower().replace("i", "")
-            conf.set("spark.executor.memory", memory)
+            conf.set("spark.executor.memory", _format_spark_memory(self._compute.memory))
 
         if self._compute.gpus > 0:
             conf.set("spark.executor.resource.gpu.amount", str(self._compute.gpus))
@@ -155,27 +164,49 @@ class SparkProcessor(Processor):
         if not self._connected or self._sc is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
+        if not batch_args:
+            if batch_kwargs is not None and len(batch_kwargs) != 0:
+                raise ValueError("batch_args and batch_kwargs must have the same length")
+            return []
+
         if batch_kwargs is None:
             batch_kwargs = [{} for _ in batch_args]
 
         # Combine args and kwargs into tuples
         work_items = list(zip(batch_args, batch_kwargs, strict=True))
 
-        def _execute_task(item: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
-            task_args, task_kwargs = item
+        def _execute_partition(
+            partition: Iterable[tuple[tuple[Any, ...], dict[str, Any]]],
+        ) -> Iterator[Any]:
+            it = iter(partition)
+            try:
+                first_args, first_kwargs = next(it)
+            except StopIteration:
+                return
             func = cloudpickle.loads(func_bytes)
-            return func(*task_args, **task_kwargs)
+            yield func(*first_args, **first_kwargs)
+            for task_args, task_kwargs in it:
+                yield func(*task_args, **task_kwargs)
 
-        # Create RDD and map
-        rdd = self._sc.parallelize(work_items, len(work_items))
-        return cast("list[Any]", rdd.map(_execute_task).collect())
+        # Unpickle func_bytes once per partition instead of once per item, and
+        # cap partitions at Spark's default parallelism so large batches do not
+        # degenerate into 1-element partitions.
+        default_parallelism = getattr(self._sc, "defaultParallelism", None)
+        if isinstance(default_parallelism, int) and default_parallelism > 0:
+            rdd = self._sc.parallelize(work_items, min(len(work_items), default_parallelism))
+        else:
+            rdd = self._sc.parallelize(work_items)
+        return cast("list[Any]", rdd.mapPartitions(_execute_partition).collect())
 
     def map(
         self,
         func_bytes: bytes,
         iterables: list[Any],
     ) -> list[Any]:
-        """Map function over iterables using Spark's native map.
+        """Map function over iterables using Spark's ``mapPartitions``.
+
+        Deserializes ``func_bytes`` once per non-empty partition instead of on
+        every element.
 
         Args:
             func_bytes: cloudpickle-serialized function
@@ -187,9 +218,19 @@ class SparkProcessor(Processor):
         if not self._connected or self._sc is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
-        def _apply_func(item: Any) -> Any:
+        if not iterables:
+            return []
+
+        def _apply_partition(partition: Iterable[Any]) -> Iterator[Any]:
+            it = iter(partition)
+            try:
+                first = next(it)
+            except StopIteration:
+                return
             func = cloudpickle.loads(func_bytes)
-            return func(item)
+            yield func(first)
+            for item in it:
+                yield func(item)
 
         rdd = self._sc.parallelize(iterables)
-        return cast("list[Any]", rdd.map(_apply_func).collect())
+        return cast("list[Any]", rdd.mapPartitions(_apply_partition).collect())

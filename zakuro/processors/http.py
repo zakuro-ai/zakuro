@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from zakuro.errors import load_reply, mark_remote
+from zakuro.processors._gpu_guard import refuse_if_too_few_gpus
 from zakuro.processors._payload import build_execute_payload
 from zakuro.processors.base import Processor, ProcessorConfig
 
@@ -49,44 +51,16 @@ class HttpProcessor(Processor):
 
         from zakuro.client import ZakuroClient
 
-        # Update compute with URI-based host/port
-        self._compute.host = self._config.host
-        self._compute.port = self._config.port
+        # Build a per-connection Compute copy carrying the authoritative URI
+        # host/port so shared Compute specs are never mutated in place.
+        target = copy.copy(self._compute)
+        target.host = self._config.host
+        target.port = self._config.port
+        target.uri = self._config.endpoint
 
-        self._client = ZakuroClient(self._compute)
+        self._client = ZakuroClient(target)
         self._connected = True
-        self._refuse_if_worker_cannot_meet_the_spec()
-
-    def _refuse_if_worker_cannot_meet_the_spec(self) -> None:
-        """Fail loudly when the worker cannot provide what was asked for.
-
-        This path talks to ONE worker directly, so there is no router to match
-        a spec against a fleet -- and nothing was checking. `Compute(gpus=1)`
-        therefore ran happily on a CPU-only worker and returned a perfectly
-        normal-looking answer, which is the worst way to be wrong: the caller
-        asked for a GPU, did not get one, and was not told.
-
-        Only GPUs are enforced. CPUs and memory are shared and oversubscribed
-        by design, so a shortfall there is scheduling pressure rather than a
-        promise the worker cannot keep.
-        """
-        if self._compute.gpus <= 0:
-            return
-        try:
-            info = self.info()
-        except Exception:
-            # An unreachable worker is the caller's next error anyway; do not
-            # replace it with a confusing one about resources.
-            return
-        available = (info.get("resources") or {}).get("gpus_total", 0)
-        if available < self._compute.gpus:
-            raise RuntimeError(
-                f"This Compute asks for {self._compute.gpus} GPU(s) but the worker at "
-                f"{self._compute.host}:{self._compute.port} reports {available}. "
-                "Running here would silently give you a CPU. Route through a broker "
-                "(`zakuro.nodes()` and `Compute(uri=node.uri)`) so the request can be "
-                "placed on a node that has one."
-            )
+        refuse_if_too_few_gpus("http", self._config, self._compute.gpus, self.info)
 
     def disconnect(self) -> None:
         """Close HTTP client connection."""

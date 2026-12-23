@@ -347,3 +347,198 @@ class TestDirectAddressingIsRefused:
         # has to be asked for rather than being what happens by default.
         monkeypatch.setenv("ZAKURO_ALLOW_DIRECT", "1")
         assert Compute(uri="spark://master:7077", verify=False).uri == "spark://master:7077"
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "ray://evil.example:10001/foo@localhost",
+            "http://evil.example/@127.0.0.1",
+            "http://evil.example?x=@localhost",
+            "http://evil.example#@127.0.0.1",
+            "ray://localhost@evil.example:10001",
+            "ray://evil.example\\@localhost",
+            "zc://evil.example\\@127.0.0.1",
+            "http://0.0.0.0:3960",
+        ],
+    )
+    def test_authority_spoofing_and_path_at_bypasses_are_refused(self, uri):
+        with pytest.raises(ValueError):
+            Compute(uri=uri, verify=False)
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "zc://[2001:db8::1]",
+            "zc://[2001:db8::1]:9000",
+            "broker://[2001:db8::1]",
+            "zc://198.51.100.10",
+            "zc://198.51.100.10:9000",
+        ],
+    )
+    def test_raw_ipv4_and_portless_ipv6_broker_uris_are_refused(self, uri):
+        with pytest.raises(ValueError, match="not an identity"):
+            Compute(uri=uri, verify=False)
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "zc://[::1]",
+            "zc://[::1]:9000",
+            "ray://[::1]",
+            "ray://[::1]:10001",
+            "zc://LOCALHOST:9000",
+            "ray://LOCALHOST:10001",
+            "http://127.0.0.2:3960",
+        ],
+    )
+    def test_ipv6_loopback_and_case_insensitive_localhost_are_allowed(self, uri):
+        c = Compute(uri=uri, verify=False)
+        assert c.uri == uri
+        if "[::1]" in uri:
+            assert c.endpoint.startswith("http://[::1]:")
+
+
+class TestMeshProxyAndCredentialsCache:
+    """TTL cache for mesh_proxy_url() and stat-cached credentials (api_key + api_url)."""
+
+    def test_mesh_proxy_url_caches_hit_and_miss_and_invalidates_on_env_or_reset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from zakuro import mesh
+
+        mesh.reset_cache()
+        now = [100.0]
+        monkeypatch.setattr(mesh.time, "monotonic", lambda: now[0])
+
+        calls: list[tuple[str, int]] = []
+        should_succeed = [True]
+
+        class _DummySock:
+            def __enter__(self) -> _DummySock:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        def fake_connect(addr: tuple[str, int], timeout: float = 1.0) -> _DummySock:
+            calls.append(addr)
+            if not should_succeed[0]:
+                raise OSError("refused")
+            return _DummySock()
+
+        monkeypatch.setattr(mesh.socket, "create_connection", fake_connect)
+        monkeypatch.setenv("ZC_MESH_PROXY", "127.0.0.1:18888")
+
+        try:
+            # Hit is cached for 5 s: 10 calls issue only 1 TCP probe.
+            for _ in range(10):
+                assert mesh.proxy_for("10.13.13.42") == "http://127.0.0.1:18888"
+            assert len(calls) == 1
+
+            # Past hit TTL (5 s): re-probes.
+            now[0] += 5.5
+            assert mesh.mesh_proxy_url() == "http://127.0.0.1:18888"
+            assert len(calls) == 2
+
+            # Env var change immediately invalidates cache.
+            monkeypatch.setenv("ZC_MESH_PROXY", "127.0.0.1:19999")
+            assert mesh.mesh_proxy_url() == "http://127.0.0.1:19999"
+            assert len(calls) == 3
+            assert calls[-1] == ("127.0.0.1", 19999)
+
+            # reset_cache() immediately invalidates cache.
+            should_succeed[0] = False
+            mesh.reset_cache()
+            for _ in range(10):
+                assert mesh.mesh_proxy_url() is None
+            assert len(calls) == 4  # Miss cached for 2 s
+
+            # Past miss TTL (2 s): re-probes and picks up recovery.
+            should_succeed[0] = True
+            now[0] += 2.5
+            assert mesh.mesh_proxy_url() == "http://127.0.0.1:19999"
+            assert len(calls) == 5
+        finally:
+            mesh.reset_cache()
+
+    def test_api_key_and_api_url_share_stat_cache_and_invalidate_on_edit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        import os
+        from pathlib import Path
+
+        from zakuro import mesh
+
+        for var in ("ZAKURO_API_KEY", "ZAKURO_AUTH", "ZAKURO_API_URL"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("ZAKURO_HOME", str(tmp_path))
+        mesh.reset_cache()
+
+        cred = tmp_path / "credentials"
+        cred.write_text("api_key: zk_one\napi_url: https://hub-one.example.test/\n")
+
+        reads = {"n": 0}
+        orig_read_text = Path.read_text
+
+        def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+            if self == cred:
+                reads["n"] += 1
+            return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "read_text", counting_read_text)
+        try:
+            for _ in range(10):
+                assert mesh.api_key() == "zk_one"
+                assert mesh.api_url() == "https://hub-one.example.test"
+            assert reads["n"] == 1
+
+            # Editing the credentials file immediately invalidates the stat cache.
+            cred.write_text("api_key: zk_two_longer\napi_url: https://hub-two.example.test\n")
+            st = cred.stat()
+            os.utime(cred, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            assert mesh.api_key() == "zk_two_longer"
+            assert mesh.api_url() == "https://hub-two.example.test"
+            assert reads["n"] == 2
+        finally:
+            mesh.reset_cache()
+
+    def test_nodes_prefers_ipv4_and_ipv6_loopback_strictly_over_mesh(self, monkeypatch):
+        from zakuro import mesh
+
+        mesh.reset_cache()
+        monkeypatch.setattr(
+            mesh,
+            "_endpoints",
+            lambda: [
+                "10.13.13.42:9000",
+                "[::1]:9000",
+                "10.13.13.99:9000",
+                "127.0.0.1.example.com:9000",
+            ],
+        )
+
+        def fake_get_json(url: str, timeout: float, headers=None):
+            if url.endswith("/health"):
+                if "10.13.13.42" in url or "[::1]:9000" in url:
+                    return {
+                        "service": "zakuro-broker",
+                        "node_id": "zc://node-v6",
+                        "node_name": "alpha",
+                        "build": {"version": "0.1.0"},
+                    }
+                return {
+                    "service": "zakuro-broker",
+                    "node_id": "zc://node-lookalike",
+                    "node_name": "beta",
+                    "build": {"version": "0.1.0"},
+                }
+            return {"workers": []}
+
+        monkeypatch.setattr(mesh, "_get_json", fake_get_json)
+        try:
+            found = {n.node_id: n for n in mesh.nodes(refresh=True)}
+            assert found["zc://node-v6"].endpoint == "[::1]:9000"
+            # "127.0.0.1.example.com:9000" does not start with "127.0.0.1:" so mesh wins.
+            assert found["zc://node-lookalike"].endpoint == "10.13.13.99:9000"
+        finally:
+            mesh.reset_cache()

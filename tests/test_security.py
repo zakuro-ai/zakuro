@@ -20,11 +20,18 @@ def test_default_hub_url_is_https():
     "url",
     [
         "https://hub.zakuro-ai.com",
+        "HTTPS://hub.zakuro-ai.com",
+        "wss://hub.zakuro-ai.com/ws",
+        "WSS://hub.zakuro-ai.com/ws",
         "http://localhost:9000",
         "http://127.0.0.1:9000",
         "http://127.5.6.7:9000",
         "http://[::1]:9000",
         "http://10.13.13.202:3960",
+        "ws://localhost:9000/ws",
+        "ws://127.0.0.1:9000/ws",
+        "ws://[::1]:9000/ws",
+        "ws://10.13.13.202:3960/ws",
     ],
 )
 def test_allowed_urls(url, monkeypatch):
@@ -32,15 +39,52 @@ def test_allowed_urls(url, monkeypatch):
     ensure_secure_for_key(url)
 
 
-def test_plain_http_remote_refused(monkeypatch):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hub.example.com",
+        "ws://hub.example.com/ws",
+        "WS://hub.example.com/ws",
+    ],
+)
+def test_plain_http_and_ws_remote_refused(url, monkeypatch):
     monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
     with pytest.raises(InsecureTransportError, match="ZAKURO_ALLOW_INSECURE_HTTP"):
-        ensure_secure_for_key("http://hub.example.com")
+        ensure_secure_for_key(url)
 
 
-def test_opt_in_allows_plain_http(monkeypatch):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hub.example.com",
+        "ws://hub.example.com/ws",
+    ],
+)
+def test_opt_in_allows_plain_http_and_ws(url, monkeypatch):
     monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
-    ensure_secure_for_key("http://hub.example.com")
+    ensure_secure_for_key(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://hub.example.com/data",
+        "FTP://localhost/data",
+        "file:///etc/passwd",
+        "gopher://hub.example.com",
+        "tcp://hub.example.com:9000",
+        "zc://hub.example.com:9000",
+    ],
+)
+def test_unsupported_schemes_always_refused(url, monkeypatch):
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    with pytest.raises(InsecureTransportError, match="unsupported scheme"):
+        ensure_secure_for_key(url)
+
+    # ZAKURO_ALLOW_INSECURE_HTTP only opts in to http/ws, never ftp/file/etc.
+    monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
+    with pytest.raises(InsecureTransportError, match="unsupported scheme"):
+        ensure_secure_for_key(url)
 
 
 def _no_post(monkeypatch):
@@ -80,3 +124,77 @@ def test_reconcile_balance_withholds_key_over_plain_http(monkeypatch):
     monkeypatch.setattr(httpx, "get", lambda *a, **k: calls.append(1))
     assert reconcile.dashboard_balance() is None
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "10.13.13.0",
+        "10.13.13.1",
+        "10.13.13.202",
+        "10.13.13.255",
+    ],
+)
+def test_needs_proxy_accepts_strict_mesh_ipv4_cidr(host: str) -> None:
+    from zakuro.mesh import _needs_proxy
+
+    assert _needs_proxy(host) is True
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "10.13.13.evil.com",
+        "10.13.13.1.nip.io",
+        "10.13.13.1.attacker.example",
+        "10.13.13.256",
+        "10.13.13.1:9000",
+        "10.13.13.01",
+        "10.13.13.",
+        "10.13.14.1",
+        "127.0.0.1",
+        "::1",
+        "",
+    ],
+)
+def test_needs_proxy_rejects_lookalike_hostnames_and_non_mesh_hosts(host: str) -> None:
+    from zakuro.mesh import _needs_proxy
+
+    assert _needs_proxy(host) is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.13.13.evil.com",
+        "http://10.13.13.evil.com:9000/execute",
+        "http://10.13.13.1.nip.io",
+        "http://10.13.13.1.nip.io:3960/me",
+        "ws://10.13.13.evil.com/ws",
+        "ws://10.13.13.1.nip.io/ws",
+        "http://10.13.13.256:9000",
+        "http://10.13.14.1:9000",
+    ],
+)
+def test_mesh_prefix_lookalike_hostnames_refused_for_key_transport(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZAKURO-0017: attacker domains sharing the mesh prefix cannot bypass cleartext refusal."""
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    with pytest.raises(InsecureTransportError, match="ZAKURO_ALLOW_INSECURE_HTTP"):
+        ensure_secure_for_key(url)
+
+
+def test_client_refuses_bearer_token_to_mesh_lookalike_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zakuro.client import ZakuroClient
+    from zakuro.compute import Compute
+
+    monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+    client = ZakuroClient(
+        Compute(host="10.13.13.evil.com", port=3960, verify=False),
+        config=Config(auth_token="zk_secret"),
+    )
+    with pytest.raises(InsecureTransportError):
+        client._auth_headers()

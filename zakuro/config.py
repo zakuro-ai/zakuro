@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -195,31 +197,87 @@ def load_user_config(path: Path | None = None) -> Config:
     return config
 
 
-def write_user_config(config: Config, path: Path | None = None) -> Path:
-    """Write ``config`` to ``~/.zakuro/config.yaml`` with mode 0600.
+def _write_private_temp(directory: Path, prefix: str, data: bytes) -> Path:
+    """Create a unique sibling temp file atomically with mode ``0o600`` and fsync it."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    for _ in range(16):
+        tmp_path = directory / f".{prefix}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_path, flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1  # ownership transferred to file wrapper
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return tmp_path
+    raise RuntimeError(f"Could not allocate unique temporary file in {directory}")
 
-    Creates the parent directory if missing. If the target already exists, it
-    is moved to ``<target>.bak`` before the new contents are written. Returns
-    the path that was written.
+
+def _atomic_write_private(dest: Path, data: bytes) -> None:
+    """Write ``data`` to ``dest`` atomically with mode ``0o600`` (never world-readable)."""
+    tmp_path = _write_private_temp(dest.parent, dest.name, data)
+    try:
+        os.replace(tmp_path, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def write_user_config(config: Config, path: Path | None = None) -> Path:
+    """Write ``config`` to ``~/.zakuro/config.yaml`` atomically with mode 0600.
+
+    Creates the parent directory with mode ``0o700`` if missing. Serializes the
+    new payload before touching existing files, writes to a unique ``0o600``
+    temporary file (never exposing ``auth_token`` at ``0o644``), copies any
+    existing config to ``<target>.bak`` with mode ``0o600``, and atomically
+    replaces ``target``. Returns the path that was written.
     """
     target = path if path is not None else USER_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    if target.exists():
-        backup = target.with_suffix(target.suffix + ".bak")
-        target.replace(backup)
 
     payload = {
         "default_host": config.default_host,
         "default_port": config.default_port,
         "auth_token": config.auth_token,
         "tailscale_enabled": config.tailscale_enabled,
+        "hub_url": config.hub_url,
+        "cache_dir": config.cache_dir,
     }
     # Drop only fields that were never set (None). False is intentionally kept
     # so disabling tailscale persists.
     payload = {k: v for k, v in payload.items() if v is not None}
+    serialized = yaml.safe_dump(payload, sort_keys=True).encode("utf-8")
 
-    with open(target, "w", encoding="utf-8") as f:
-        yaml.safe_dump(payload, f, sort_keys=True)
-    os.chmod(target, 0o600)
+    parent_existed = target.parent.exists()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not parent_existed:
+        os.chmod(target.parent, 0o700)
+
+    tmp_path = _write_private_temp(target.parent, target.name, serialized)
+    try:
+        if target.exists():
+            backup = target.with_suffix(target.suffix + ".bak")
+            _atomic_write_private(backup, target.read_bytes())
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+    with _yaml_cache_lock:
+        _yaml_cache.pop(str(target), None)
     return target

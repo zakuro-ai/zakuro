@@ -14,7 +14,7 @@ Example:
     >>> result = remote_fn()  # Runs on Zakuro cluster
 """
 
-__version__ = "0.2.32"
+__version__ = "0.2.33"
 __build__ = "2026-10-04T00:00:00+0000"
 
 import importlib as _importlib
@@ -29,7 +29,7 @@ from zakuro.dataset import Dataset, dataset
 from zakuro.decision_replay import DecisionReplay, replay_decisions
 from zakuro.fn import Fn, cls, fn
 from zakuro.mesh import NodeInfo, nodes, resolve_node
-from zakuro.model import ChatResult, Model, TranscriptResult, model
+from zakuro.model import ChatResult, Model, PredictResult, TranscriptResult, model
 from zakuro.processors.broker import BrokerError
 from zakuro.processors.registry import available_processors
 from zakuro.receipts import Receipt, ReceiptVerification, verify_receipt
@@ -65,6 +65,7 @@ __all__ = [
     "ChatResult",
     "Model",
     "model",
+    "PredictResult",
     "TranscriptResult",
     "available_processors",
     "detect_backend",

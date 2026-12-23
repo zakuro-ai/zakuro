@@ -51,6 +51,14 @@ def build_client_ssl_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
     return ctx
 
 
+def require_client_ssl_context() -> ssl.SSLContext:
+    """Load and build the mTLS ``SSLContext`` from ``ZAKURO_CLIENT_CERT_DIR`` (never ``None``)."""
+    material = load_client_tls()
+    if material is None:
+        raise ClientTlsError(f"{ENV_VAR} is not set")
+    return build_client_ssl_context(*material)
+
+
 def client_ssl_context() -> ssl.SSLContext | None:
     """SSL context with the client cert loaded and the worker verified against ``ca.crt``."""
     material = load_client_tls()

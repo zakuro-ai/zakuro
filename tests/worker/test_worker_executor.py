@@ -235,3 +235,31 @@ def test_a_payload_the_worker_cannot_load_comes_back_flagged():
     exc = cloudpickle.loads(ex.execute_function(payload))
     assert isinstance(exc, ModuleNotFoundError)
     assert is_load_failure(exc)
+
+
+def test_ordered_dict_ttl_eviction_and_refresh_order(clean_store) -> None:
+    """_last_used is an OrderedDict: touching moves to end, eviction pops expired head in O(1)."""
+    from collections import OrderedDict
+
+    assert isinstance(ex._last_used, OrderedDict)
+    clean_store.setenv("ZAKURO_CLS_IDLE_TTL_S", "10")
+    now = [100.0]
+    clean_store.setattr(ex.time, "monotonic", lambda: now[0])
+
+    i0 = ex._put_instance("i0", "v0")
+    now[0] = 101.0
+    i1 = ex._put_instance("i1", "v1")
+    now[0] = 102.0
+    i2 = ex._put_instance("i2", "v2")
+
+    # Touch i0 at t=105 -> moves to end behind i1 (101) and i2 (102).
+    now[0] = 105.0
+    assert ex._get_instance(i0) == "v0"
+    assert list(ex._last_used.keys()) == [i1, i2, i0]
+
+    # At t=113 (cutoff=103): i1 (101) and i2 (102) expire, i0 (105) stays live.
+    now[0] = 113.0
+    assert ex._get_instance(i0) == "v0"
+    assert i1 not in ex._instances
+    assert i2 not in ex._instances
+    assert list(ex._last_used.keys()) == [i0]

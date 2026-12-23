@@ -20,14 +20,22 @@ from zakuro.dataset import (
     PROD_API_URL,
     STAGING_API_URL,
     Dataset,
+    DatasetError,
     DatasetFormatError,
     DatasetNotFoundError,
+    DatasetPathError,
     resolve_api_url,
 )
 
 UUID = "e629e662-1d32-4e52-88e9-b0e83416c852"
 DIGEST = "f" * 64
 CSV = b"text,label\nThe film was fantastic,positive\nTerrible service,negative\n"
+
+
+@pytest.fixture(autouse=True)
+def _clean_auth_env(monkeypatch):
+    """Isolate public-dataset tests from any ambient shell API key."""
+    monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
 
 
 def _sha(body: bytes) -> str:
@@ -222,6 +230,120 @@ class TestIntegrity:
         with pytest.raises(OSError, match="sha256"):
             zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path).download()
 
+    def test_poisoned_cache_file_is_detected_and_refetched_atomically(self, monkeypatch, tmp_path):
+        fake_get, calls = _routes()
+        monkeypatch.setattr(httpx, "get", fake_get)
+        cache_dir = tmp_path / "cache"
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=cache_dir)
+        assert len(d.load()) == 2
+        cached_file = cache_dir / DIGEST / "data.csv"
+        assert cached_file.read_bytes() == CSV
+
+        # Poison the on-disk cache entry; next fetch must detect sha256 mismatch,
+        # re-fetch from remote, and atomically repair the cached file.
+        cached_file.write_bytes(b"text,label\npoisoned,bad\n")
+        file_calls_before = sum("/files/" in c for c in calls)
+        rows = d.load()
+        assert len(rows) == 2
+        assert rows[0]["label"] == "positive"
+        assert sum("/files/" in c for c in calls) == file_calls_before + 1
+        assert cached_file.read_bytes() == CSV
+        # No leftover temporary files.
+        assert [p.name for p in (cache_dir / DIGEST).iterdir()] == ["data.csv"]
+
+    def test_download_repairs_corrupted_dest_file(self, monkeypatch, tmp_path):
+        fake_get, _ = _routes()
+        monkeypatch.setattr(httpx, "get", fake_get)
+        dest = tmp_path / "out"
+        dest.mkdir()
+        (dest / "data.csv").write_bytes(b"corrupt")
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path / "cache")
+        d.download(dest=dest)
+        assert (dest / "data.csv").read_bytes() == CSV
+
+
+class TestPathSafety:
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "/etc/passwd",
+            "../escape.csv",
+            "sub/../../escape.csv",
+            "sub\\evil.csv",
+            "data\x00.csv",
+            "C:/evil.csv",
+            "",
+            ".",
+            "..",
+            "a//b.csv",
+            "/leading/slash.csv",
+        ],
+    )
+    def test_unsafe_remote_file_paths_are_rejected(self, monkeypatch, tmp_path, bad_path):
+        secret = tmp_path / "outside.csv"
+        secret.write_bytes(b"secret,data\n1,2\n")
+        files = [{"path": bad_path, "sha256": _sha(CSV), "size_bytes": len(CSV)}]
+        fake_get, calls = _routes(files=files)
+        monkeypatch.setattr(httpx, "get", fake_get)
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path / "cache")
+        with pytest.raises((DatasetPathError, DatasetError, ValueError)):
+            d.load()
+        with pytest.raises((DatasetPathError, DatasetError, ValueError)):
+            d.download(dest=tmp_path / "dest")
+        # Never even issued a file download for a traversal path.
+        assert not any("/files/" in c for c in calls)
+
+    @pytest.mark.parametrize(
+        "bad_digest",
+        [
+            "../escape",
+            "a/b",
+            "/tmp",
+            ".",
+            "..",
+            "abc\\def",
+            "abc\x00def",
+            "",
+        ],
+    )
+    def test_unsafe_remote_digest_is_rejected(self, tmp_path, bad_digest):
+        d = Dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path / "cache")
+        d._meta = {
+            "dataset_id": UUID,
+            "digest": bad_digest,
+            "name": "d",
+            "files": [{"path": "data.csv", "sha256": _sha(CSV), "size_bytes": len(CSV)}],
+            "size_bytes": len(CSV),
+        }
+        with pytest.raises(DatasetPathError):
+            d.load()
+        with pytest.raises(DatasetPathError):
+            d.download(dest=tmp_path / "dest")
+
+    def test_symlink_escape_inside_cache_is_rejected(self, monkeypatch, tmp_path):
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"sensitive")
+        cache_dir = tmp_path / "cache"
+        version_dir = cache_dir / DIGEST
+        version_dir.mkdir(parents=True)
+        (version_dir / "data.csv").symlink_to(outside)
+
+        fake_get, calls = _routes()
+        monkeypatch.setattr(httpx, "get", fake_get)
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=cache_dir)
+        with pytest.raises(DatasetPathError):
+            d.load()
+        assert not any("/files/" in c for c in calls)
+
+    def test_nested_relative_path_is_allowed(self, monkeypatch, tmp_path):
+        files = [{"path": "splits/train/part-0.csv", "sha256": _sha(CSV), "size_bytes": len(CSV)}]
+        fake_get, _ = _routes(files=files)
+        monkeypatch.setattr(httpx, "get", fake_get)
+        out = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path / "cache").download(
+            dest=tmp_path / "dest"
+        )
+        assert (out / "splits" / "train" / "part-0.csv").read_bytes() == CSV
+
 
 class TestCaching:
     def test_a_second_load_makes_no_new_requests(self, monkeypatch, tmp_path):
@@ -297,3 +419,76 @@ class TestExports:
         from zakuro import public
 
         assert hasattr(public, "dataset")
+
+
+class TestStreamingLoad:
+    def _dataset_with_file(self, tmp_path, filename: str, content: bytes) -> Dataset:
+        ver_dir = tmp_path / DIGEST
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        (ver_dir / filename).write_bytes(content)
+        d = Dataset("zc://alice/stream", api_url="http://x", cache_dir=tmp_path)
+        d._meta = {
+            "dataset_id": UUID,
+            "digest": DIGEST,
+            "name": "stream",
+            "files": [{"path": filename, "sha256": "", "size_bytes": len(content)}],
+            "size_bytes": len(content),
+        }
+        return d
+
+    def test_csv_load_with_limit_stops_before_reading_tail(self, tmp_path):
+        # Put valid header + 3 rows followed by >64 KiB of padding and invalid UTF-8 at the tail.
+        # If load(limit=2) read the full file it would decode the invalid UTF-8 tail and fail.
+        head = b"id,label\n1,a\n2,b\n3,c\n"
+        filler = b"99,ok\n" * 20_000
+        body = head + filler + b"\xff\xfe\xfa\n"
+        d = self._dataset_with_file(tmp_path, "large.csv", body)
+
+        assert d.load(limit=2) == [{"id": "1", "label": "a"}, {"id": "2", "label": "b"}]
+        assert d.columns == ["id", "label"]
+        assert d.load(limit=0) == []
+
+    def test_tsv_and_tab_stream_with_limit(self, tmp_path):
+        body = b"k\tv\n1\tone\n2\ttwo\n3\tthree\n"
+        for ext in (".tsv", ".tab"):
+            d = self._dataset_with_file(tmp_path, f"data{ext}", body)
+            assert d.load(limit=1) == [{"k": "1", "v": "one"}]
+            assert d.load(limit=-1) == [{"k": "1", "v": "one"}, {"k": "2", "v": "two"}]
+
+    def test_jsonl_load_with_limit_breaks_early_skipping_blank_and_non_dict(self, tmp_path):
+        # Line 6 is deliberately malformed JSON: early-break streaming must stop after 2 dicts.
+        body = (
+            b"\n"
+            b"[1, 2, 3]\n"
+            b'{"id": 1, "ok": true}\n'
+            b'"scalar"\n'
+            b'{"id": 2, "ok": false}\n'
+            b"{NOT VALID JSON\n"
+        )
+        for ext in (".jsonl", ".ndjson"):
+            d = self._dataset_with_file(tmp_path, f"events{ext}", body)
+            assert d.load(limit=2) == [{"id": 1, "ok": True}, {"id": 2, "ok": False}]
+            assert d.columns == ["id", "ok"]
+            assert d.load(limit=0) == []
+
+    def test_non_utf8_stream_raises_dataset_format_error(self, tmp_path):
+        d_csv = self._dataset_with_file(tmp_path, "bad.csv", b"\xff\xfe\x00\x01")
+        with pytest.raises(DatasetFormatError, match="not UTF-8"):
+            d_csv.load(limit=1)
+        d_jsonl = self._dataset_with_file(tmp_path, "bad.jsonl", b"\xff\xfe\x00\x01")
+        with pytest.raises(DatasetFormatError, match="not UTF-8"):
+            d_jsonl.load(limit=1)
+
+    def test_parquet_with_limit_zero_still_raises_format_error(self, tmp_path):
+        d = self._dataset_with_file(tmp_path, "data.parquet", b"PAR1\x00\x00")
+        with pytest.raises(DatasetFormatError):
+            d.load(limit=0)
+
+    def test_monkeypatched_fetch_falls_back_to_rows_from_bytes(self, monkeypatch, tmp_path):
+        d = self._dataset_with_file(tmp_path, "data.csv", b"a,b\n1,2\n")
+        monkeypatch.setattr(d, "_fetch", lambda _f: b"a,b\n9,10\n11,12\n")
+        assert d.load(limit=1) == [{"a": "9", "b": "10"}]
+
+        d2 = self._dataset_with_file(tmp_path, "data.csv", b"a,b\n1,2\n")
+        monkeypatch.setattr(Dataset, "_fetch", lambda _self, _f: b"a,b\n7,8\n")
+        assert d2.load() == [{"a": "7", "b": "8"}]
