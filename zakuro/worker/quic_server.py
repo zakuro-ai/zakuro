@@ -708,8 +708,8 @@ class WorkerQuicProtocol(QuicConnectionProtocol):
         return await self._run_in_pool(_execute_payload_job, job_arg)
 
 
-def _atomic_write_file(path: Path, data: bytes, mode: int) -> None:
-    """Atomically write *data* to *path* with permissions *mode* from creation."""
+def _atomic_write_private_file(path: Path, data: bytes) -> None:
+    """Atomically write *data* to *path*, readable only by its owner from creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
     last_err: OSError | None = None
     for _ in range(16):
@@ -718,7 +718,7 @@ def _atomic_write_file(path: Path, data: bytes, mode: int) -> None:
             fd = os.open(
                 str(tmp_path),
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                mode,
+                0o600,
             )
         except FileExistsError as exc:
             last_err = exc
@@ -771,8 +771,8 @@ def _ensure_certificate() -> tuple[Path, Path]:
         encryption_algorithm=serialization.NoEncryption(),
     )
     cert_pem = cert.public_bytes(serialization.Encoding.PEM)
-    _atomic_write_file(_KEY_PATH, key_pem, 0o600)
-    _atomic_write_file(_CERT_PATH, cert_pem, 0o644)
+    _atomic_write_private_file(_KEY_PATH, key_pem)
+    _atomic_write_private_file(_CERT_PATH, cert_pem)
     return _CERT_PATH, _KEY_PATH
 
 

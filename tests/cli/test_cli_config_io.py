@@ -98,7 +98,7 @@ class TestWriteUserConfig:
         real_open = os.open
         real_replace = os.replace
 
-        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        def spy_open(path, flags, mode, *args, **kwargs):  # no default: a call must name its mode
             observed_opens.append((flags, mode))
             return real_open(path, flags, mode, *args, **kwargs)
 

@@ -382,7 +382,7 @@ def test_quic_server_cleans_streams_reassembler_cancels_tasks_and_handles_bad_ca
     asyncio.run(scenario())
 
 
-def test_quic_ensure_certificate_writes_private_key_0600_atomically(
+def test_quic_ensure_certificate_writes_both_files_0600_atomically(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     pytest.importorskip("aioquic")
@@ -400,8 +400,8 @@ def test_quic_ensure_certificate_writes_private_key_0600_atomically(
     got_cert, got_key = quic_server._ensure_certificate()
     assert got_cert == cert_path and got_key == key_path
     assert cert_path.is_file() and key_path.is_file()
-    key_mode = stat.S_IMODE(key_path.stat().st_mode)
-    assert key_mode == 0o600
+    for path in (key_path, cert_path):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     # No leftover temporary files.
     assert sorted(p.name for p in cert_dir.iterdir()) == [
         "quic_worker_cert.pem",
