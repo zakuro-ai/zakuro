@@ -13,11 +13,14 @@ import contextlib
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
+
+from zakuro._net import format_url
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
@@ -61,6 +64,7 @@ class Worker:
     """
 
     _registry: list[Worker] = []
+    _registry_lock: threading.Lock = threading.Lock()
 
     def __init__(
         self,
@@ -130,10 +134,11 @@ class Worker:
             name or f"worker-{chosen_port}",
             transport,
         )
-        cls._registry.append(worker)
+        with cls._registry_lock:
+            cls._registry.append(worker)
         try:
             worker._wait_ready(timeout)
-        except Exception:
+        except BaseException:
             worker.stop()
             raise
         return worker
@@ -145,20 +150,26 @@ class Worker:
             self._wait_ready_quic(timeout)
 
     def _wait_ready_http(self, timeout: float) -> None:
-        deadline = time.time() + timeout
-        url = f"http://{self._host}:{self._port}/health"
-        while time.time() < deadline:
-            if self._proc.poll() is not None:
-                raise RuntimeError(
-                    f"worker {self._name!r} exited early (rc={self._proc.returncode})"
-                )
-            try:
-                r = httpx.get(url, timeout=0.5)
-                if r.status_code == 200:
-                    return
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.2)
+        deadline = time.monotonic() + timeout
+        url = format_url("http", self._host, self._port, "/health")
+        delay = 0.01
+        with httpx.Client(timeout=0.5) as client:
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    raise RuntimeError(
+                        f"worker {self._name!r} exited early (rc={self._proc.returncode})"
+                    )
+                try:
+                    r = client.get(url)
+                    if r.status_code == 200:
+                        return
+                except httpx.HTTPError:
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 1.5, 0.1)
         raise TimeoutError(f"worker {self._name!r} did not become healthy within {timeout}s")
 
     def _wait_ready_quic(self, timeout: float) -> None:
@@ -176,7 +187,7 @@ class Worker:
                 )
             try:
                 config = ProcessorConfig(scheme="quic", host=self._host, port=self._port)
-                compute = Compute(uri=f"quic://{self._host}:{self._port}", verify=False)
+                compute = Compute(uri=format_url("quic", self._host, self._port), verify=False)
                 processor = QuicProcessor(config, compute)
                 processor.connect()
                 try:
@@ -195,7 +206,7 @@ class Worker:
     @property
     def uri(self) -> str:
         scheme = "quic" if self._transport == "quic" else "zakuro"
-        return f"{scheme}://{self._host}:{self._port}"
+        return format_url(scheme, self._host, self._port)
 
     @property
     def transport(self) -> str:
@@ -230,7 +241,7 @@ class Worker:
     def info(self) -> dict[str, Any]:
         """Fetch the worker's info payload (transport-appropriate)."""
         if self._transport == "http":
-            r = httpx.get(f"http://{self._host}:{self._port}/info", timeout=2.0)
+            r = httpx.get(format_url("http", self._host, self._port, "/info"), timeout=2.0)
             r.raise_for_status()
             return cast("dict[str, Any]", r.json())
         from zakuro.compute import Compute
@@ -255,8 +266,9 @@ class Worker:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
-        if self in self._registry:
-            self._registry.remove(self)
+        with self._registry_lock:
+            if self in self._registry:
+                self._registry.remove(self)
 
     def __enter__(self) -> Worker:
         return self
@@ -271,6 +283,8 @@ class Worker:
 
 @atexit.register
 def _cleanup_workers() -> None:
-    for worker in list(Worker._registry):
+    with Worker._registry_lock:
+        workers = list(Worker._registry)
+    for worker in workers:
         with contextlib.suppress(Exception):
             worker.stop()

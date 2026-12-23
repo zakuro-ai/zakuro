@@ -198,10 +198,10 @@ def test_transcribe_posts_to_hub_and_returns_transcript_result(tmp_path, monkeyp
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"fake-audio-bytes")
 
-    m = zk.model(f"zc://{VALID_UUID}", hub="http://hub.example")
+    m = zk.model(f"zc://{VALID_UUID}", hub="https://hub.example", api_key="zk_test")
     result = m.transcribe(str(clip))
 
-    assert captured["url"] == f"http://hub.example/api/models/{VALID_UUID}/transcribe"
+    assert captured["url"] == f"https://hub.example/api/models/{VALID_UUID}/transcribe"
     assert captured["filename"] == "clip.wav"
     assert captured["content"] == b"fake-audio-bytes"
     assert "language" not in captured["data"]
@@ -232,8 +232,8 @@ def test_transcribe_uri_forms_all_produce_bare_uuid_url(tmp_path, monkeypatch, u
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    zk.model(uri, hub="http://hub.example").transcribe(str(clip))
-    assert captured["url"] == f"http://hub.example/api/models/{VALID_UUID}/transcribe"
+    zk.model(uri, hub="https://hub.example", api_key="zk_test").transcribe(str(clip))
+    assert captured["url"] == f"https://hub.example/api/models/{VALID_UUID}/transcribe"
 
 
 def test_transcribe_language_sent_when_given(tmp_path, monkeypatch):
@@ -248,7 +248,9 @@ def test_transcribe_language_sent_when_given(tmp_path, monkeypatch):
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip), language="sn")
+    zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(
+        str(clip), language="sn"
+    )
     assert captured["data"]["language"] == "sn"
 
 
@@ -264,7 +266,7 @@ def test_transcribe_accepts_path_str_and_file_object(tmp_path, monkeypatch):
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    m = zk.model(VALID_UUID, hub="http://hub.example")
+    m = zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test")
 
     m.transcribe(clip)  # pathlib.Path
     m.transcribe(str(clip))  # str
@@ -315,8 +317,8 @@ def test_transcribe_hub_from_hub_argument(tmp_path, monkeypatch):
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    m = zk.model(VALID_UUID, hub="http://custom-hub:1234/")
-    assert m.hub_url == "http://custom-hub:1234"
+    m = zk.model(VALID_UUID, hub="https://custom-hub:1234/", api_key="zk_test")
+    assert m.hub_url == "https://custom-hub:1234"
     m.transcribe(str(clip))
 
 
@@ -341,7 +343,9 @@ def test_transcribe_truncated_true_is_surfaced(tmp_path, monkeypatch):
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    result = zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip))
+    result = zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(
+        str(clip)
+    )
     assert result.truncated is True
 
 
@@ -364,7 +368,7 @@ def test_transcribe_error_statuses_raise_with_hub_message(tmp_path, monkeypatch,
     clip.write_bytes(b"x")
 
     with pytest.raises(ModelInferenceError, match=detail["errors"][0]):
-        zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip))
+        zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(str(clip))
 
 
 def test_transcribe_413_raises_with_file_too_large_message(tmp_path, monkeypatch):
@@ -379,7 +383,7 @@ def test_transcribe_413_raises_with_file_too_large_message(tmp_path, monkeypatch
     clip.write_bytes(b"x")
 
     with pytest.raises(ModelInferenceError, match="file exceeds 25 MB limit"):
-        zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip))
+        zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(str(clip))
 
 
 def test_transcribe_422_raises_with_decode_error_message(tmp_path, monkeypatch):
@@ -394,7 +398,7 @@ def test_transcribe_422_raises_with_decode_error_message(tmp_path, monkeypatch):
     clip.write_bytes(b"x")
 
     with pytest.raises(ModelInferenceError, match="audio could not be decoded"):
-        zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip))
+        zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(str(clip))
 
 
 def test_transcribe_transport_failure_raises_model_inference_error(tmp_path, monkeypatch):
@@ -405,8 +409,8 @@ def test_transcribe_transport_failure_raises_model_inference_error(tmp_path, mon
     clip = tmp_path / "clip.wav"
     clip.write_bytes(b"x")
 
-    with pytest.raises(ModelInferenceError):
-        zk.model(VALID_UUID, hub="http://hub.example").transcribe(str(clip))
+    with pytest.raises(ModelInferenceError, match="Failed to reach hub"):
+        zk.model(VALID_UUID, hub="https://hub.example", api_key="zk_test").transcribe(str(clip))
 
 
 def test_extract_error_message_still_handles_broker_error_shape():

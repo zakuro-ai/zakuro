@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, cast
 
 import cloudpickle
@@ -12,7 +13,7 @@ import cloudpickle
 from zakuro.errors import mark_load_failure
 
 
-def execute_function(payload: bytes) -> bytes:
+def execute_function(payload: bytes, *, tenant_id: str | None = None) -> bytes:
     """
     Execute a serialized function and return serialized result.
 
@@ -21,6 +22,9 @@ def execute_function(payload: bytes) -> bytes:
 
     Args:
         payload: cloudpickle-serialized dict with func, args, kwargs
+        tenant_id: Verified caller tenant identifier (from JWT claims or HMAC
+            wire envelope) used to isolate stateful ``@cls`` instances. ``None``
+            in unauthenticated local mode.
 
     Returns:
         cloudpickle-serialized result or exception
@@ -51,38 +55,38 @@ def execute_function(payload: bytes) -> bytes:
             return cast(bytes, cloudpickle.dumps(result))
 
         elif action == "create_instance":
-            # Class instantiation
+            # Class instantiation (tenant-scoped, never overwrites live IDs)
             klass = data["klass"]
             args = data.get("args", ())
             kwargs = data.get("kwargs", {})
-
             client_id = data.get("instance_id")
-            _ensure_capacity(client_id)
-            instance = klass(*args, **kwargs)
-
-            # Use client-provided instance_id for broker affinity routing,
-            # otherwise auto-generate one
-            if client_id:
-                instance_id = _put_instance(client_id, instance)
-            else:
-                instance_id = _store_instance(instance)
-            return cast(bytes, cloudpickle.dumps({"instance_id": instance_id}))
+            return cast(
+                bytes,
+                cloudpickle.dumps(
+                    _create_instance_action(
+                        klass, args, kwargs, client_id=client_id, tenant_id=tenant_id
+                    )
+                ),
+            )
 
         elif action == "call_method":
-            # Method call on stored instance
+            # Method call on stored instance (tenant-scoped, public methods only)
             instance_id = data["instance_id"]
             method_name = data["method"]
             args = data.get("args", ())
             kwargs = data.get("kwargs", {})
-
-            instance = _get_instance(instance_id)
-            method = getattr(instance, method_name)
-            result = method(*args, **kwargs)
+            result = _call_method_action(
+                instance_id, method_name, args, kwargs, tenant_id=tenant_id
+            )
             return cast(bytes, cloudpickle.dumps(result))
 
         elif action == "release_instance":
-            _cleanup_instance(data["instance_id"])
-            return cast(bytes, cloudpickle.dumps({"released": True}))
+            return cast(
+                bytes,
+                cloudpickle.dumps(
+                    _release_instance_action(data["instance_id"], tenant_id=tenant_id)
+                ),
+            )
 
         else:
             raise ValueError(f"Unknown action: {action}")
@@ -94,14 +98,17 @@ def execute_function(payload: bytes) -> bytes:
 
 # In-memory, node-local, bounded instance store (ZAK-0016).
 #
-# Per-worker (not per tenant), thread-safe. Bounded by a max count and an idle
-# TTL, both read from the environment at use time:
+# Tenant-scoped when a verified tenant_id is present (JWT claims or signed
+# wire envelope), thread-safe. Bounded by a max count and an idle TTL, both
+# read from the environment at use time:
 #   ZAKURO_CLS_MAX_INSTANCES  (default 1024)
 #   ZAKURO_CLS_IDLE_TTL_S     (default 3600; <= 0 disables the TTL)
-# Expired instances are evicted lazily on create/get. Creating past the cap
-# (after evicting expired ones) is refused; active instances are never evicted.
-_instances: dict[str, Any] = {}
-_last_used: dict[str, float] = {}
+# Expired instances are evicted lazily on create/get/release. Creating past the
+# cap (after evicting expired ones) is refused; active instances are never
+# evicted or overwritten by another create_instance call.
+_StoreKey = str | tuple[str, str]
+_instances: dict[_StoreKey, Any] = {}
+_last_used: OrderedDict[_StoreKey, float] = OrderedDict()
 _instance_counter = 0
 _lock = threading.RLock()
 
@@ -114,7 +121,41 @@ class InstanceStoreFullError(RuntimeError):
 
 
 class InstanceNotFoundError(ValueError):
-    """Raised when an instance id is unknown, expired or evicted."""
+    """Raised when an instance id is unknown, expired, evicted, or not owned by caller."""
+
+
+class InstanceAlreadyExistsError(ValueError):
+    """Raised when ``create_instance`` targets an instance id that is already live."""
+
+
+def _validate_instance_id(instance_id: Any) -> str:
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ValueError("instance_id must be a non-empty string")
+    return instance_id
+
+
+def _store_key(instance_id: str, tenant_id: str | None = None) -> _StoreKey:
+    """Build the internal store key: plain ``str`` when anonymous, ``(tenant, id)`` when scoped."""
+    validated = _validate_instance_id(instance_id)
+    if tenant_id is None:
+        return validated
+    return (tenant_id, validated)
+
+
+def _validate_method_name(method_name: Any) -> str:
+    """Reject non-string, empty, private, or dunder method names."""
+    if not isinstance(method_name, str) or not method_name or method_name.startswith("_"):
+        raise PermissionError(f"Calling private or dunder method {method_name!r} is not allowed")
+    return method_name
+
+
+def _resolve_public_method(instance: Any, method_name: Any) -> Any:
+    """Resolve a public callable attribute on *instance*, blocking dunder/private access."""
+    name = _validate_method_name(method_name)
+    method = getattr(instance, name)
+    if not callable(method):
+        raise TypeError(f"Attribute {name!r} is not callable")
+    return method
 
 
 def _max_instances() -> int:
@@ -125,8 +166,11 @@ def _max_instances() -> int:
 
 
 def _idle_ttl_s() -> float:
+    raw = os.environ.get("ZAKURO_CLS_IDLE_TTL_S")
+    if raw is None:
+        return DEFAULT_IDLE_TTL_S
     try:
-        return float(os.environ.get("ZAKURO_CLS_IDLE_TTL_S", DEFAULT_IDLE_TTL_S))
+        return float(raw)
     except ValueError:
         return DEFAULT_IDLE_TTL_S
 
@@ -136,25 +180,43 @@ def _evict_expired() -> int:
     ttl = _idle_ttl_s()
     if ttl <= 0:
         return 0
-    now = time.monotonic()
+    cutoff = time.monotonic() - ttl
+    evicted = 0
     with _lock:
-        stale = [i for i, t in _last_used.items() if now - t > ttl]
-        for instance_id in stale:
-            _cleanup_instance(instance_id)
-    return len(stale)
+        # _last_used is maintained in non-decreasing timestamp order via
+        # move_to_end() on every insert/touch, so expired entries sit at the
+        # head and eviction is amortized O(1).
+        while _last_used:
+            oldest_id, oldest_ts = next(iter(_last_used.items()))
+            if oldest_ts >= cutoff:
+                break
+            _last_used.popitem(last=False)
+            _instances.pop(oldest_id, None)
+            evicted += 1
+    return evicted
 
 
-def _ensure_capacity(instance_id: str | None = None) -> None:
-    """Raise InstanceStoreFullError if a new instance cannot be stored.
+def _ensure_capacity(
+    instance_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+    allow_existing: bool = True,
+) -> None:
+    """Raise if a new instance cannot be stored.
 
     Call before constructing the object so a refused create costs nothing.
-    Replacing an existing id does not grow the store and is always allowed.
+    When ``allow_existing=False`` (used by ``create_instance``), an existing
+    live id for the same tenant raises :class:`InstanceAlreadyExistsError`
+    rather than silently overwriting it or bypassing ``max_instances``.
     """
     with _lock:
-        if instance_id is not None and instance_id in _instances:
-            return
-        if len(_instances) >= _max_instances():
-            _evict_expired()
+        _evict_expired()
+        if instance_id is not None:
+            key = _store_key(instance_id, tenant_id)
+            if key in _instances:
+                if allow_existing:
+                    return
+                raise InstanceAlreadyExistsError(f"Instance already exists: {instance_id}")
         if len(_instances) >= _max_instances():
             raise InstanceStoreFullError(
                 f"Instance store full ({_max_instances()} instances); "
@@ -162,35 +224,113 @@ def _ensure_capacity(instance_id: str | None = None) -> None:
             )
 
 
-def _put_instance(instance_id: str, instance: Any) -> str:
-    """Store an instance under a given id, enforcing the cap."""
+def _put_instance(
+    instance_id: str,
+    instance: Any,
+    *,
+    tenant_id: str | None = None,
+    allow_overwrite: bool = True,
+) -> str:
+    """Store an instance under a given id (scoped by *tenant_id*), enforcing the cap."""
     with _lock:
-        _ensure_capacity(instance_id)
-        _instances[instance_id] = instance
-        _last_used[instance_id] = time.monotonic()
+        _ensure_capacity(instance_id, tenant_id=tenant_id, allow_existing=allow_overwrite)
+        key = _store_key(instance_id, tenant_id)
+        _instances[key] = instance
+        _last_used[key] = time.monotonic()
+        _last_used.move_to_end(key)
     return instance_id
 
 
-def _store_instance(instance: Any) -> str:
-    """Store an instance under a fresh id and return it."""
+def _store_instance(instance: Any, *, tenant_id: str | None = None) -> str:
+    """Store an instance under a fresh id (scoped by *tenant_id*) and return it."""
     global _instance_counter
     with _lock:
         _instance_counter += 1
-        return _put_instance(f"instance_{_instance_counter}", instance)
+        return _put_instance(
+            f"instance_{_instance_counter}",
+            instance,
+            tenant_id=tenant_id,
+            allow_overwrite=False,
+        )
 
 
-def _get_instance(instance_id: str) -> Any:
-    """Retrieve an instance by ID, refreshing its idle timer."""
+def _get_instance(instance_id: str, *, tenant_id: str | None = None) -> Any:
+    """Retrieve an instance by ID within *tenant_id*'s scope, refreshing its idle timer."""
     with _lock:
         _evict_expired()
-        if instance_id not in _instances:
+        key = _store_key(instance_id, tenant_id)
+        if key not in _instances:
             raise InstanceNotFoundError(f"Instance not found: {instance_id} (expired or evicted)")
-        _last_used[instance_id] = time.monotonic()
-        return _instances[instance_id]
+        _last_used[key] = time.monotonic()
+        _last_used.move_to_end(key)
+        return _instances[key]
 
 
-def _cleanup_instance(instance_id: str) -> None:
-    """Remove an instance from storage (idempotent)."""
+def _release_instance(instance_id: str, *, tenant_id: str | None = None) -> None:
+    """Remove an instance owned by *tenant_id*; raise if unknown or owned by another tenant."""
     with _lock:
-        _instances.pop(instance_id, None)
-        _last_used.pop(instance_id, None)
+        _evict_expired()
+        key = _store_key(instance_id, tenant_id)
+        if key not in _instances:
+            raise InstanceNotFoundError(f"Instance not found: {instance_id} (expired or evicted)")
+        _instances.pop(key, None)
+        _last_used.pop(key, None)
+
+
+def _cleanup_instance(instance_id: _StoreKey, *, tenant_id: str | None = None) -> None:
+    """Remove an instance from storage (idempotent helper for internal/test cleanup)."""
+    with _lock:
+        if isinstance(instance_id, tuple) and tenant_id is None:
+            key: _StoreKey = instance_id
+        else:
+            key = _store_key(cast(str, instance_id), tenant_id)
+        _instances.pop(key, None)
+        _last_used.pop(key, None)
+
+
+def _create_instance_action(
+    klass: Any,
+    args: Any,
+    kwargs: Any,
+    *,
+    client_id: Any = None,
+    tenant_id: str | None = None,
+) -> dict[str, str]:
+    """Handle ``action == 'create_instance'`` with tenant isolation and no overwrite."""
+    validated_id = _validate_instance_id(client_id) if client_id is not None else None
+    _ensure_capacity(validated_id, tenant_id=tenant_id, allow_existing=False)
+    instance = klass(*args, **kwargs)
+    if validated_id is not None:
+        return {
+            "instance_id": _put_instance(
+                validated_id, instance, tenant_id=tenant_id, allow_overwrite=False
+            )
+        }
+    return {"instance_id": _store_instance(instance, tenant_id=tenant_id)}
+
+
+def _call_method_action(
+    instance_id: Any,
+    method_name: Any,
+    args: Any,
+    kwargs: Any,
+    *,
+    tenant_id: str | None = None,
+) -> Any:
+    """Handle ``action == 'call_method'`` with tenant isolation and dunder/private blocking."""
+    validated_id = _validate_instance_id(instance_id)
+    validated_method = _validate_method_name(method_name)
+    instance = _get_instance(validated_id, tenant_id=tenant_id)
+    method = _resolve_public_method(instance, validated_method)
+    return method(*args, **kwargs)
+
+
+def _release_instance_action(
+    instance_id: Any,
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, bool]:
+    """Handle ``action == 'release_instance'`` strictly within *tenant_id*'s scope."""
+    validated_id = _validate_instance_id(instance_id)
+    _release_instance(validated_id, tenant_id=tenant_id)
+    return {"released": True}

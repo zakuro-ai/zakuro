@@ -12,8 +12,11 @@ import math
 import os
 import shutil
 import socket
+import threading
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
+
+from zakuro._net import format_url
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
@@ -54,7 +57,7 @@ def detect_backend(config: Config | None = None) -> str | None:
         return f"zc://{_LOCAL_WORKER_HOST}:{_LOCAL_BROKER_PORT}"
 
     if _has_zc_cli() and _tcp_reachable(config.default_host, config.default_port):
-        return f"zc://{config.default_host}:{config.default_port}"
+        return format_url("zc", config.default_host, config.default_port)
 
     return None
 
@@ -87,6 +90,11 @@ _CPU_ENV_VARS = (
     "OPENBLAS_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
 )
+
+# Process-wide os.environ mutation is not thread-safe: serialize save/restore
+# across threads while keeping nested standalone calls on the same thread
+# re-entrant.
+_ENV_LIMITS_LOCK = threading.RLock()
 
 
 def ensure_standalone_is_safe(compute: Compute) -> None:
@@ -121,13 +129,14 @@ def applied_resource_limits(compute: Compute) -> Iterator[None]:
     if compute.gpus == 0:
         overrides["CUDA_VISIBLE_DEVICES"] = ""
 
-    previous: dict[str, str | None] = {key: os.environ.get(key) for key in overrides}
-    try:
-        os.environ.update(overrides)
-        yield
-    finally:
-        for key, old in previous.items():
-            if old is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = old
+    with _ENV_LIMITS_LOCK:
+        previous: dict[str, str | None] = {key: os.environ.get(key) for key in overrides}
+        try:
+            os.environ.update(overrides)
+            yield
+        finally:
+            for key, old in previous.items():
+                if old is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old

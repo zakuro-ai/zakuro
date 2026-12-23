@@ -41,12 +41,50 @@ except ImportError:  # pragma: no cover - exercised only without the extra
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_IPV6_RE = re.compile(r"\b[A-Fa-f0-9:]*:[A-Fa-f0-9:]+\b")  # loose, intentional
-_HOME_PATH_RE = re.compile(r"(/Users|/home)/[^/]+")
+_HEX_GROUP = r"[0-9A-Fa-f]{1,4}"
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IPV4_EMBED = rf"{_IPV4_OCTET}(?:\.{_IPV4_OCTET}){{3}}"
+_IPV6_ZONE = r"(?:%[0-9A-Za-z._-]+)?"
+# Matches genuine RFC 4291 IPv6 addresses (full 8-group, IPv4-embedded, or
+# compressed forms with `::`) without matching ISO timestamps (`12:34:56`),
+# `host:port`, MAC addresses, or `foo::bar` identifiers.
+_IPV6_RE = re.compile(
+    r"(?<![0-9A-Za-z:])(?:"
+    rf"(?:{_HEX_GROUP}:){{7}}{_HEX_GROUP}"
+    rf"|(?:{_HEX_GROUP}:){{6}}{_IPV4_EMBED}"
+    rf"|(?:{_HEX_GROUP}:){{1,5}}:{_IPV4_EMBED}"
+    rf"|(?:{_HEX_GROUP}:){{1,4}}:(?:{_HEX_GROUP}:){{1}}{_IPV4_EMBED}"
+    rf"|(?:{_HEX_GROUP}:){{1,3}}:(?:{_HEX_GROUP}:){{2}}{_IPV4_EMBED}"
+    rf"|(?:{_HEX_GROUP}:){{1,2}}:(?:{_HEX_GROUP}:){{3}}{_IPV4_EMBED}"
+    rf"|{_HEX_GROUP}::(?:{_HEX_GROUP}:){{4}}{_IPV4_EMBED}"
+    rf"|::(?:{_HEX_GROUP}:){{0,5}}{_IPV4_EMBED}"
+    rf"|(?:{_HEX_GROUP}:){{1,6}}:{_HEX_GROUP}"
+    rf"|(?:{_HEX_GROUP}:){{1,5}}(?::{_HEX_GROUP}){{1,2}}"
+    rf"|(?:{_HEX_GROUP}:){{1,4}}(?::{_HEX_GROUP}){{1,3}}"
+    rf"|(?:{_HEX_GROUP}:){{1,3}}(?::{_HEX_GROUP}){{1,4}}"
+    rf"|(?:{_HEX_GROUP}:){{1,2}}(?::{_HEX_GROUP}){{1,5}}"
+    rf"|{_HEX_GROUP}:(?::{_HEX_GROUP}){{1,6}}"
+    rf"|(?:{_HEX_GROUP}:){{1,7}}:"
+    rf"|:(?::{_HEX_GROUP}){{1,7}}"
+    rf"){_IPV6_ZONE}(?![0-9A-Za-z:]|\.[0-9A-Za-z])"
+)
+_API_KEY_RE = re.compile(r"\bzk_[A-Za-z0-9_-]{8,}\b")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_HOME_PATH_RE = re.compile(r"(/Users|/home)/[^/\s'\",;:)}\]]+")
 _SENSITIVE_HEADER_KEYS = frozenset(
-    {"authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"}
+    {
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-broker-api-key",
+        "x-zakuro-token",
+        "x-serving-token",
+    }
 )
 _REDACTED = "<redacted>"
+_MAX_SCRUB_DEPTH = 32
 _REQUEST_CONTEXT: ContextVar[Mapping[str, str]] = ContextVar(
     "_zakuro_sentry_request_context", default=MappingProxyType({})
 )
@@ -150,25 +188,45 @@ def _scrub_request(event: dict[str, Any]) -> None:
                 headers[key] = _REDACTED
 
 
-def _scrub_strings_in_place(node: Any) -> None:
+def _scrub_strings_in_place(
+    node: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
     """Walk the event tree and rewrite any string fields with PII redacted."""
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if isinstance(value, str):
-                node[key] = _redact_pii_in_string(value)
-            else:
-                _scrub_strings_in_place(value)
-    elif isinstance(node, list):
-        for index, value in enumerate(node):
-            if isinstance(value, str):
-                node[index] = _redact_pii_in_string(value)
-            else:
-                _scrub_strings_in_place(value)
+    if isinstance(node, str):
+        return _redact_pii_in_string(node)
+    if not isinstance(node, (dict, list, tuple)):
+        return node
+    if _depth >= _MAX_SCRUB_DEPTH:
+        return _REDACTED
+    seen = _seen if _seen is not None else set()
+    obj_id = id(node)
+    if obj_id in seen:
+        return node
+    seen.add(obj_id)
+    try:
+        if isinstance(node, dict):
+            for key, value in list(node.items()):
+                node[key] = _scrub_strings_in_place(value, _depth=_depth + 1, _seen=seen)
+            return node
+        if isinstance(node, list):
+            for index, value in enumerate(node):
+                node[index] = _scrub_strings_in_place(value, _depth=_depth + 1, _seen=seen)
+            return node
+        return tuple(
+            _scrub_strings_in_place(value, _depth=_depth + 1, _seen=seen) for value in node
+        )
+    finally:
+        seen.discard(obj_id)
 
 
 def _redact_pii_in_string(value: str) -> str:
+    value = _BEARER_RE.sub(f"Bearer {_REDACTED}", value)
+    value = _API_KEY_RE.sub(_REDACTED, value)
     value = _EMAIL_RE.sub("<email>", value)
-    value = _IPV4_RE.sub("<ip>", value)
     value = _IPV6_RE.sub("<ip>", value)
+    value = _IPV4_RE.sub("<ip>", value)
     value = _HOME_PATH_RE.sub(lambda m: f"{m.group(1)}/<user>", value)
     return value

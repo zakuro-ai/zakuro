@@ -72,9 +72,97 @@ class TestWriteUserConfig:
         target = fake_home / ".zakuro" / "config.yaml"
         target.parent.mkdir(parents=True)
         target.write_text("default_host: old.example.com\n")
-        cfg = cfg_mod.Config(default_host="new.example.com")
+        target.chmod(0o644)
+        cfg = cfg_mod.Config(default_host="new.example.com", auth_token="zk_new_secret")
         cfg_mod.write_user_config(cfg)
         backup = target.with_suffix(".yaml.bak")
         assert backup.exists()
         assert "old.example.com" in backup.read_text()
         assert "new.example.com" in target.read_text()
+        assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    def test_creates_parent_dir_with_0700(self, fake_home: Path) -> None:
+        cfg = cfg_mod.Config(auth_token="zk_secret")
+        cfg_mod.write_user_config(cfg)
+        parent = fake_home / ".zakuro"
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+
+    def test_atomic_0600_creation_without_world_readable_window(
+        self, fake_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        observed_opens: list[tuple[int, int]] = []
+        observed_replace_modes: list[int] = []
+        real_open = os.open
+        real_replace = os.replace
+
+        def spy_open(path, flags, mode, *args, **kwargs):  # no default: a call must name its mode
+            observed_opens.append((flags, mode))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def spy_replace(src, dst):
+            observed_replace_modes.append(stat.S_IMODE(Path(src).stat().st_mode))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "open", spy_open)
+        monkeypatch.setattr(os, "replace", spy_replace)
+
+        cfg_mod.write_user_config(cfg_mod.Config(auth_token="zk_top_secret"))
+
+        assert observed_opens, "expected atomic os.open call"
+        for flags, mode in observed_opens:
+            assert flags & os.O_CREAT
+            assert flags & os.O_EXCL
+            assert mode == 0o600
+        assert observed_replace_modes == [0o600]
+        # No leftover temporary files.
+        remaining = list((fake_home / ".zakuro").iterdir())
+        assert [p.name for p in remaining] == ["config.yaml"]
+
+    def test_preserves_existing_config_when_serialization_fails(
+        self, fake_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import yaml
+
+        target = fake_home / ".zakuro" / "config.yaml"
+        cfg_mod.write_user_config(
+            cfg_mod.Config(default_host="keep.example.com", auth_token="zk_keep")
+        )
+        original = target.read_text()
+
+        def boom(*_args, **_kwargs):
+            raise yaml.YAMLError("serialization failure")
+
+        monkeypatch.setattr(yaml, "safe_dump", boom)
+        with pytest.raises(yaml.YAMLError):
+            cfg_mod.write_user_config(cfg_mod.Config(default_host="broken.example.com"))
+
+        assert target.read_text() == original
+        assert not target.with_suffix(".yaml.bak").exists()
+        assert [p.name for p in target.parent.iterdir()] == ["config.yaml"]
+
+    def test_cleans_up_temp_file_when_replace_fails(
+        self, fake_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        target = fake_home / ".zakuro" / "config.yaml"
+        cfg_mod.write_user_config(cfg_mod.Config(default_host="orig.example.com"))
+        original = target.read_text()
+
+        real_replace = os.replace
+
+        def fail_on_target(src, dst):
+            if Path(dst) == target:
+                raise OSError("disk full on rename")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_on_target)
+        with pytest.raises(OSError, match="disk full on rename"):
+            cfg_mod.write_user_config(cfg_mod.Config(default_host="new.example.com"))
+
+        assert target.read_text() == original
+        tmp_leftovers = [p for p in target.parent.iterdir() if p.name.endswith(".tmp")]
+        assert tmp_leftovers == []

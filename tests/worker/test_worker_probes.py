@@ -148,3 +148,123 @@ def test_health_aliases_ready(client, monkeypatch):
     r_ready = client.get("/ready")
     assert r_health.status_code == r_ready.status_code
     assert r_health.json()["status"] == r_ready.json()["status"]
+
+
+# ---------------------------------------------------------------------------
+# Z14 — concurrent /ready probes + cached httpx.AsyncClient & Minio clients
+# ---------------------------------------------------------------------------
+
+
+def test_ready_runs_broker_and_storage_probes_concurrently(client, monkeypatch):
+    """Broker and storage probes run via asyncio.gather instead of sequentially."""
+    import asyncio
+
+    broker_started: asyncio.Event | None = None
+    storage_started: asyncio.Event | None = None
+
+    def _ensure_events() -> tuple[asyncio.Event, asyncio.Event]:
+        nonlocal broker_started, storage_started
+        if broker_started is None or storage_started is None:
+            broker_started = asyncio.Event()
+            storage_started = asyncio.Event()
+        return broker_started, storage_started
+
+    async def _slow_broker():
+        b_ev, s_ev = _ensure_events()
+        b_ev.set()
+        await asyncio.wait_for(s_ev.wait(), timeout=1.0)
+        return True, None
+
+    async def _slow_storage():
+        b_ev, s_ev = _ensure_events()
+        s_ev.set()
+        await asyncio.wait_for(b_ev.wait(), timeout=1.0)
+        return True, None
+
+    monkeypatch.setattr(worker_server, "_check_broker_reachable", _slow_broker)
+    monkeypatch.setattr(worker_server, "_check_storage_reachable", _slow_storage)
+
+    r = client.get("/ready")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ready"
+
+
+def test_ready_caches_probe_http_client_and_closes_on_shutdown(monkeypatch):
+    """Repeated broker probes reuse one httpx.AsyncClient and shutdown closes it."""
+    import httpx
+
+    created: list[object] = []
+    closed: list[object] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, *, timeout: float = 2.0) -> None:
+            self.timeout = timeout
+            self.is_closed = False
+            self.gets = 0
+            created.append(self)
+
+        async def get(self, url: str, timeout: float | None = None):
+            self.gets += 1
+            return httpx.Response(200)
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+            closed.append(self)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setenv("ZAKURO_BROKER_URL", "http://127.0.0.1:9000")
+    for var in ("ZAKURO_S3_ENDPOINT", "ZAKURO_S3_ACCESS_KEY", "ZAKURO_S3_SECRET_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    with TestClient(worker_server.app) as c:
+        for _ in range(5):
+            r = c.get("/ready")
+            assert r.status_code == 200
+        assert len(created) == 1
+        assert created[0].gets == 5  # type: ignore[attr-defined]
+        assert closed == []
+
+    # FastAPI shutdown closed and cleared the cached probe client.
+    assert len(closed) == 1
+    assert created[0].is_closed is True  # type: ignore[attr-defined]
+    assert worker_server._probe_http_client is None
+
+
+def test_ready_caches_minio_client_by_connection_tuple_and_clears_on_shutdown(monkeypatch):
+    """Repeated storage probes reuse Minio per connection tuple and rebuild on config change."""
+    import sys
+    import types
+
+    created: list[tuple[str, str, str, bool]] = []
+
+    class _FakeMinio:
+        def __init__(
+            self, endpoint: str, *, access_key: str, secret_key: str, secure: bool
+        ) -> None:
+            created.append((endpoint, access_key, secret_key, secure))
+            self.calls = 0
+
+        def list_buckets(self) -> list[str]:
+            self.calls += 1
+            return []
+
+    fake_minio = types.ModuleType("minio")
+    fake_minio.Minio = _FakeMinio  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "minio", fake_minio)
+    monkeypatch.delenv("ZAKURO_BROKER_URL", raising=False)
+    monkeypatch.setenv("ZAKURO_S3_ENDPOINT", "s3.example.test:9000")
+    monkeypatch.setenv("ZAKURO_S3_ACCESS_KEY", "ak1")
+    monkeypatch.setenv("ZAKURO_S3_SECRET_KEY", "sk1")
+    monkeypatch.setenv("ZAKURO_S3_SECURE", "true")
+
+    with TestClient(worker_server.app) as c:
+        for _ in range(4):
+            assert c.get("/ready").status_code == 200
+        assert len(created) == 1
+
+        # Changing credentials/endpoint invalidates the cached Minio instance.
+        monkeypatch.setenv("ZAKURO_S3_ACCESS_KEY", "ak2")
+        assert c.get("/ready").status_code == 200
+        assert len(created) == 2
+
+    assert worker_server._probe_minio_cache is None

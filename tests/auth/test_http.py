@@ -65,6 +65,34 @@ def test_health_stays_open(auth_env: bytes) -> None:
         assert c.get("/health").status_code == 200
 
 
+def test_metrics_requires_metrics_read_scope(
+    auth_env: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("prometheus_client")
+    with TestClient(app) as c:
+        assert c.get("/metrics").status_code == 401
+        assert (
+            c.get(
+                "/metrics", headers=_bearer(issue_token(auth_env, scopes=["exec:fn"]))
+            ).status_code
+            == 401
+        )
+        assert (
+            c.get(
+                "/metrics", headers=_bearer(issue_token(auth_env, scopes=["worker:info"]))
+            ).status_code
+            == 401
+        )
+        ok = c.get("/metrics", headers=_bearer(issue_token(auth_env, scopes=["metrics:read"])))
+        assert ok.status_code == 200
+        assert ok.headers["content-type"].startswith("text/plain")
+
+    # When ZAKURO_AUTH_REQUIRED is unset, /metrics stays open for local/test scrapes.
+    monkeypatch.delenv("ZAKURO_AUTH_REQUIRED", raising=False)
+    with TestClient(app) as c:
+        assert c.get("/metrics").status_code == 200
+
+
 def test_token_never_logged(auth_env: bytes, caplog: pytest.LogCaptureFixture) -> None:
     token = issue_token(auth_env, scopes=["exec:fn"], exp_delta=-60)
     with caplog.at_level("DEBUG"), TestClient(app) as c:

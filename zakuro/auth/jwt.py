@@ -19,14 +19,19 @@ Design notes
 
 from __future__ import annotations
 
+import functools
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
 try:
     import jwt as _pyjwt
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
     from jwt.exceptions import (
         ExpiredSignatureError,
         InvalidAudienceError,
@@ -76,14 +81,39 @@ class Claims:
         return scope in self.scopes
 
 
-def _public_key_from_env() -> bytes:
-    """Read the broker's Ed25519 public key from ``ZAKURO_JWT_PUBLIC_KEY_PEM`` or its path.
+_pub_key_lock = threading.Lock()
+# Cached ((source_tag, value_or_path, st_ino, st_mtime_ns, st_size), Ed25519PublicKey)
+_env_pub_key_cache: tuple[tuple[str, str, int, int, int], Ed25519PublicKey] | None = None
+
+
+def clear_public_key_cache() -> None:
+    """Clear cached parsed Ed25519 public keys (env and explicit PEM)."""
+    global _env_pub_key_cache
+    with _pub_key_lock:
+        _env_pub_key_cache = None
+    _parse_ed25519_public_key.cache_clear()
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_ed25519_public_key(pem: bytes) -> Ed25519PublicKey:
+    try:
+        key = load_pem_public_key(pem)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise JwtSignatureError(f"invalid Ed25519 public key PEM: {exc}") from exc
+    if not isinstance(key, Ed25519PublicKey):
+        raise JwtSignatureError(f"expected Ed25519 public key, got {type(key).__name__}")
+    return key
+
+
+def _public_key_from_env() -> Ed25519PublicKey:
+    """Read and parse the broker's Ed25519 public key from ``ZAKURO_JWT_PUBLIC_KEY_PEM``.
 
     The env var may carry either the PEM string directly (multi-line) or a
-    filesystem path. A missing value raises :class:`JwtSignatureError`
-    rather than returning ``None`` — refusing all tokens is the right
-    failure mode when the worker can't know who signed them.
+    filesystem path. Stat-validated / env-keyed caching avoids repeated disk
+    I/O and OpenSSL ASN.1 PEM parsing on every authenticated request while
+    immediately reflecting env updates or key rotations on disk.
     """
+    global _env_pub_key_cache
     raw = os.environ.get("ZAKURO_JWT_PUBLIC_KEY_PEM", "").strip()
     if not raw:
         raise JwtSignatureError(
@@ -91,13 +121,34 @@ def _public_key_from_env() -> bytes:
             "the worker with the broker's Ed25519 public key (PEM)."
         )
     if raw.startswith("-----BEGIN"):
-        return raw.encode("utf-8")
+        cache_key = ("pem", raw, 0, 0, 0)
+        with _pub_key_lock:
+            cached = _env_pub_key_cache
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+        parsed = _parse_ed25519_public_key(raw.encode("utf-8"))
+        with _pub_key_lock:
+            _env_pub_key_cache = (cache_key, parsed)
+        return parsed
     # treat as a path
     try:
-        with open(raw, "rb") as f:
-            return f.read()
+        st = os.stat(raw)
     except OSError as exc:
         raise JwtSignatureError(f"could not read public key from {raw}: {exc}") from exc
+    cache_key = ("file", raw, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _pub_key_lock:
+        cached = _env_pub_key_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+    try:
+        with open(raw, "rb") as f:
+            pem_bytes = f.read()
+    except OSError as exc:
+        raise JwtSignatureError(f"could not read public key from {raw}: {exc}") from exc
+    parsed = _parse_ed25519_public_key(pem_bytes)
+    with _pub_key_lock:
+        _env_pub_key_cache = (cache_key, parsed)
+    return parsed
 
 
 def verify_jwt(
@@ -129,7 +180,11 @@ def verify_jwt(
     :class:`JwtError` on any failure. Returns the parsed claims on
     success.
     """
-    key = public_key_pem if public_key_pem is not None else _public_key_from_env()
+    key: Ed25519PublicKey = (
+        _parse_ed25519_public_key(public_key_pem)
+        if public_key_pem is not None
+        else _public_key_from_env()
+    )
     try:
         payload: dict[str, Any] = _pyjwt.decode(
             token,

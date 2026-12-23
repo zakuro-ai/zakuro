@@ -160,3 +160,46 @@ class TestCls:
         assert isinstance(Simple, Cls)
         instance = Simple()
         assert instance.get() == "value"
+
+    def test_cls_remote_auto_detect_does_not_mutate_shared_compute(self, monkeypatch) -> None:
+        """Cls.__call__ resolves detected backend on a copy with host/port/endpoint populated."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from zakuro.proxy import RemoteProxy
+
+        captured: list[Compute] = []
+
+        class _StubProxy:
+            def __init__(self, klass, args, kwargs, compute: Compute) -> None:
+                captured.append(compute)
+                self._compute = compute
+
+        monkeypatch.setattr("zakuro.standalone.detect_backend", lambda: "zakuro://127.0.0.1:3960")
+        monkeypatch.setattr("zakuro.proxy.RemoteProxy", _StubProxy)
+        assert RemoteProxy is not None
+
+        @cls
+        class WorkerModel:
+            def __init__(self, x: int) -> None:
+                self.x = x
+
+        shared = Compute(gpus=1)
+        assert shared.uri is None and shared.host is None
+        bound = WorkerModel.to(shared)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            proxies = list(pool.map(lambda i: bound(i), range(16)))
+
+        assert len(proxies) == 16
+        assert len(captured) == 16
+        # Shared Compute spec must remain completely unmutated.
+        assert shared.uri is None
+        assert shared.host is None
+        # Each proxy got its own fully resolved copy with host/port/endpoint populated.
+        for c in captured:
+            assert c is not shared
+            assert c.uri == "zakuro://127.0.0.1:3960"
+            assert c.host == "127.0.0.1"
+            assert c.port == 3960
+            assert c.endpoint == "http://127.0.0.1:3960"
+            assert c.gpus == 1

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Generic, TypeVar, cast, overload
 
 import cloudpickle
 
+from zakuro._net import format_url
 from zakuro.compute import Compute
 
 T = TypeVar("T")
@@ -67,14 +69,20 @@ class Fn(Generic[R]):
         return self._execute_single_compute(*args, **kwargs)
 
     def _execute_single_compute(self, *args: Any, **kwargs: Any) -> R:
-        """Dispatch to a single Compute target — the original single-worker path."""
-        compute = self._compute
+        """Dispatch to ``self._compute`` — the single-worker path."""
+        if self._compute is None:
+            raise RuntimeError("No compute target. Use .to(compute) first.")
+        return self._execute_on(self._compute, *args, **kwargs)
+
+    def _execute_on(self, compute: Any, *args: Any, **kwargs: Any) -> R:
+        """Execute this function on ``compute`` without mutating ``self._compute``."""
         if compute is None:
             raise RuntimeError("No compute target. Use .to(compute) first.")
 
-        uri = compute.uri
-        if uri is None and compute.host is not None:
-            uri = f"zakuro://{compute.host}:{compute.port}"
+        target = compute
+        uri = target.uri
+        if uri is None and target.host is not None:
+            uri = format_url("zakuro", target.host, target.port)
 
         if uri is None:
             from zakuro.standalone import (
@@ -85,21 +93,23 @@ class Fn(Generic[R]):
 
             uri = detect_backend()
             if uri is None:
-                ensure_standalone_is_safe(compute)
+                ensure_standalone_is_safe(target)
                 # Standalone fallback: execute in-process under advisory limits.
-                with applied_resource_limits(compute):
+                with applied_resource_limits(target):
                     return self._func(*args, **kwargs)
-            compute.uri = uri
-            # Assigning `uri` after construction does not re-run
-            # `__post_init__`, so host/port would stay None and `.endpoint`
-            # would return the "zc://in-process" placeholder -- which httpx
-            # rejects as an unsupported protocol. Resolve it explicitly.
-            compute._resolve_uri()
+            # Resolve URI on a copy when possible so shared/adaptive Compute
+            # specs are never mutated across concurrent calls, and `__post_init__`
+            # populates host/port so `.endpoint` never stays "zc://in-process".
+            if isinstance(target, Compute):
+                target = replace(target, uri=uri, verify=False)
+            else:
+                target.uri = uri
+                target._resolve_uri()
 
         from zakuro.processors.registry import get_processor
 
-        func_bytes = cloudpickle.dumps(self._func)
-        processor = get_processor(uri, compute)
+        func_bytes = self.serialize()
+        processor = get_processor(uri, target)
         with processor:
             result = cast(R, processor.execute(func_bytes, args, kwargs))
         # What the broker charged for that call, so a caller can see it
@@ -209,7 +219,8 @@ class Cls(Generic[T]):
         if self._compute is None:
             return self._klass(*args, **kwargs)
 
-        if self._compute.uri is None and self._compute.host is None:
+        target = self._compute
+        if target.uri is None and target.host is None:
             from zakuro.standalone import (
                 applied_resource_limits,
                 detect_backend,
@@ -218,16 +229,23 @@ class Cls(Generic[T]):
 
             uri = detect_backend()
             if uri is None:
-                ensure_standalone_is_safe(self._compute)
+                ensure_standalone_is_safe(target)
                 # Standalone fallback: instantiate in-process under advisory limits.
-                with applied_resource_limits(self._compute):
+                with applied_resource_limits(target):
                     return self._klass(*args, **kwargs)
-            self._compute.uri = uri
+            # Resolve URI on a copy so shared Compute specs are never mutated
+            # across concurrent instantiations and __post_init__ populates
+            # host/port/endpoint.
+            if isinstance(target, Compute):
+                target = replace(target, uri=uri, verify=False)
+            else:
+                target.uri = uri
+                target._resolve_uri()
 
         # Remote instantiation - returns a proxy
         from zakuro.proxy import RemoteProxy
 
-        return RemoteProxy(self._klass, args, kwargs, self._compute)  # type: ignore[return-value]
+        return RemoteProxy(self._klass, args, kwargs, target)  # type: ignore[return-value]
 
 
 @overload

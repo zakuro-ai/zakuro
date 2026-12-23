@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import json
+import threading
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +60,35 @@ MAX_RECEIPT_BYTES = 256_000
 #: Maximum base64 signature length accepted (matches zc's cap).
 _MAX_SIGNATURE_LEN = 256
 _PIN_FILE_NAME = "receipt_pubkeys.json"
+
+#: TTL for Hub receipt public keys fetched over HTTP.
+_HUB_KEY_CACHE_TTL_SECONDS = 300.0
+#: Minimum interval between forced Hub key refreshes triggered by an unknown kid.
+_HUB_KEY_REFRESH_COOLDOWN_SECONDS = 15.0
+_MAX_CACHE_ENTRIES = 64
+
+_PIN_CACHE_LOCK = threading.Lock()
+_PIN_CACHE: dict[str, tuple[int, int, tuple[_TrustedKey, ...]]] = {}
+
+_HUB_KEY_CACHE_LOCK = threading.Lock()
+_HUB_KEY_CACHE: dict[str, tuple[float, tuple[_TrustedKey, ...]]] = {}
+_HUB_KEY_REFRESH_AT: dict[str, float] = {}
+
+
+def _store_bounded(cache: dict[str, Any], key: str, value: Any) -> None:
+    if key not in cache and len(cache) >= _MAX_CACHE_ENTRIES:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def reset_cache() -> None:
+    """Clear stat-cached pin files, TTL Hub key cache, and Ed25519 key cache."""
+    with _PIN_CACHE_LOCK:
+        _PIN_CACHE.clear()
+    with _HUB_KEY_CACHE_LOCK:
+        _HUB_KEY_CACHE.clear()
+        _HUB_KEY_REFRESH_AT.clear()
+    _load_ed25519_public_key.cache_clear()
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -404,11 +436,22 @@ class ReceiptVerification:
         return self.ok
 
 
+@functools.lru_cache(maxsize=256)
+def _load_ed25519_public_key(raw_pubkey: bytes) -> Any:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:  # pragma: no cover - worker/crypto extra absent
+        raise ImportError(
+            "Verifying Zakuro receipts requires 'cryptography' "
+            "(install with `pip install cryptography` or `pip install 'zakuro-ai[worker]'`)."
+        ) from exc
+    return Ed25519PublicKey.from_public_bytes(raw_pubkey)
+
+
 def _verify_ed25519(raw_pubkey: bytes, message: bytes, signature: bytes) -> bool:
     """Verify an Ed25519 signature over ``message`` using ``cryptography``."""
     try:
         from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError as exc:  # pragma: no cover - worker/crypto extra absent
         raise ImportError(
             "Verifying Zakuro receipts requires 'cryptography' "
@@ -416,7 +459,7 @@ def _verify_ed25519(raw_pubkey: bytes, message: bytes, signature: bytes) -> bool
         ) from exc
     if len(signature) != 64:
         return False
-    pk = Ed25519PublicKey.from_public_bytes(raw_pubkey)
+    pk = _load_ed25519_public_key(raw_pubkey)
     try:
         pk.verify(signature, message)
         return True
@@ -424,21 +467,8 @@ def _verify_ed25519(raw_pubkey: bytes, message: bytes, signature: bytes) -> bool
         return False
 
 
-def _load_pinned_keys(pin_dir: Path | None = None) -> list[_TrustedKey]:
-    """Load pinned hub receipt keys from ``<state dir>/receipt_pubkeys.json``."""
-    from zakuro.mesh import _home
-
-    directory = pin_dir if pin_dir is not None else _home()
-    path = directory / _PIN_FILE_NAME
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(raw, dict):
-        return []
-    entries = raw.get("keys")
-    if not isinstance(entries, list):
-        return []
+def _usable_keys(entries: list[Any]) -> list[_TrustedKey]:
+    """The keys in a ``{"pubkey": ...}`` list that parse, each once."""
     out: list[_TrustedKey] = []
     seen: set[str] = set()
     for entry in entries:
@@ -454,6 +484,47 @@ def _load_pinned_keys(pin_dir: Path | None = None) -> list[_TrustedKey]:
         if key.kid not in seen:
             seen.add(key.kid)
             out.append(key)
+    return out
+
+
+def _load_pinned_keys(pin_dir: Path | None = None) -> list[_TrustedKey]:
+    """Load pinned hub receipt keys from ``<state dir>/receipt_pubkeys.json``.
+
+    Stat-cached by ``(path, st_mtime_ns, st_size)`` so batch verification does
+    not re-read and re-parse the pin file from disk on every receipt.
+    """
+    from zakuro.mesh import _home
+
+    directory = pin_dir if pin_dir is not None else _home()
+    path = directory / _PIN_FILE_NAME
+    cache_key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        with _PIN_CACHE_LOCK:
+            _PIN_CACHE.pop(cache_key, None)
+        return []
+
+    mtime_ns, size = st.st_mtime_ns, st.st_size
+    with _PIN_CACHE_LOCK:
+        cached = _PIN_CACHE.get(cache_key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return list(cached[2])
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+    except ValueError:
+        with _PIN_CACHE_LOCK:
+            _store_bounded(_PIN_CACHE, cache_key, (mtime_ns, size, ()))
+        return []
+
+    entries = raw.get("keys") if isinstance(raw, dict) else None
+    out = _usable_keys(entries) if isinstance(entries, list) else []
+
+    with _PIN_CACHE_LOCK:
+        _store_bounded(_PIN_CACHE, cache_key, (mtime_ns, size, tuple(out)))
     return out
 
 
@@ -474,37 +545,66 @@ def _check_hub_url(base: str) -> str:
     raise ValueError(f"{trimmed}: not an http(s) URL")
 
 
-def _fetch_hub_pubkeys(hub_url: str, timeout: float = 15.0) -> list[_TrustedKey]:
-    """Fetch hub receipt signing keys from ``GET {hub}/api/receipts/pubkeys``."""
-    import httpx
+def _fetch_hub_pubkeys_live(base: str, timeout: float = 15.0) -> list[_TrustedKey]:
+    """Uncached fetch of hub receipt signing keys from ``GET {base}/api/receipts/pubkeys``."""
+    from zakuro.processors._http_pool import pooled_get
 
-    base = _check_hub_url(hub_url)
     url = f"{base}/api/receipts/pubkeys"
-    reply = httpx.get(url, timeout=timeout)
+    reply = pooled_get(url, timeout=timeout)
     if reply.status_code != 200:
         raise RuntimeError(f"{url} answered HTTP {reply.status_code}")
     data = reply.json()
     entries = data.get("keys") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         raise RuntimeError(f"{url}: unreadable answer")
-    out: list[_TrustedKey] = []
-    seen: set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        pk = entry.get("pubkey")
-        if not isinstance(pk, str):
-            continue
-        try:
-            key = _TrustedKey.parse(pk)
-        except ValueError:
-            continue
-        if key.kid not in seen:
-            seen.add(key.kid)
-            out.append(key)
+    out = _usable_keys(entries)
     if not out:
         raise RuntimeError(f"{url}: no usable key in the answer")
     return out
+
+
+def _fetch_hub_pubkeys(
+    hub_url: str,
+    timeout: float = 15.0,
+    *,
+    force_refresh: bool = False,
+) -> list[_TrustedKey]:
+    """Fetch hub receipt signing keys from ``GET {hub}/api/receipts/pubkeys`` (TTL-cached)."""
+    base = _check_hub_url(hub_url)
+    now = time.monotonic()
+    if not force_refresh:
+        with _HUB_KEY_CACHE_LOCK:
+            cached = _HUB_KEY_CACHE.get(base)
+            if cached is not None and (now - cached[0]) < _HUB_KEY_CACHE_TTL_SECONDS:
+                return list(cached[1])
+
+    out = _fetch_hub_pubkeys_live(base, timeout=timeout)
+    with _HUB_KEY_CACHE_LOCK:
+        _store_bounded(_HUB_KEY_CACHE, base, (time.monotonic(), tuple(out)))
+    return out
+
+
+def _has_fresh_hub_keys(hub_url: str) -> bool:
+    try:
+        base = _check_hub_url(hub_url)
+    except ValueError:
+        return False
+    now = time.monotonic()
+    with _HUB_KEY_CACHE_LOCK:
+        cached = _HUB_KEY_CACHE.get(base)
+        return cached is not None and (now - cached[0]) < _HUB_KEY_CACHE_TTL_SECONDS
+
+
+def _maybe_refresh_hub_pubkeys(hub_url: str, timeout: float = 15.0) -> list[_TrustedKey] | None:
+    """Perform at most one forced refresh per cooldown window on unknown ``kid``."""
+    base = _check_hub_url(hub_url)
+    now = time.monotonic()
+    with _HUB_KEY_CACHE_LOCK:
+        last_refresh = _HUB_KEY_REFRESH_AT.get(base)
+        if last_refresh is not None and (now - last_refresh) < _HUB_KEY_REFRESH_COOLDOWN_SECONDS:
+            return None
+        _store_bounded(_HUB_KEY_REFRESH_AT, base, now)
+    return _fetch_hub_pubkeys(base, timeout=timeout, force_refresh=True)
 
 
 def _parse_key_set(public_key: Any) -> list[_TrustedKey]:
@@ -723,6 +823,7 @@ def verify_receipt(
             ok=False,
             error="no public_key provided, no pinned receipt key matched, and no hub_url configured",
         )
+    was_cached = _has_fresh_hub_keys(base)
     try:
         fetched = _fetch_hub_pubkeys(base, timeout=timeout)
     except Exception as exc:
@@ -730,5 +831,16 @@ def verify_receipt(
             ok=False,
             error=f"could not get the hub's receipt keys: {exc}",
         )
-    verdict, _ = _verify_against_keys(receipt_json, signature, declared_hash, fetched, "fetched")
+    verdict, unknown = _verify_against_keys(
+        receipt_json, signature, declared_hash, fetched, "fetched"
+    )
+    if unknown and was_cached:
+        try:
+            refreshed = _maybe_refresh_hub_pubkeys(base, timeout=timeout)
+        except Exception:
+            refreshed = None
+        if refreshed is not None:
+            verdict, _ = _verify_against_keys(
+                receipt_json, signature, declared_hash, refreshed, "fetched"
+            )
     return verdict

@@ -38,6 +38,13 @@ WIRE_VERSION_V1 = 0
 WIRE_VERSION_V2 = 1  # ZAK-0020: length-framed, domain-separated MAC + issued-at
 V2_MAC_DOMAIN = b"zakuro-wire-v2"
 
+_U32_BE = struct.Struct(">I")
+_U64_BE = struct.Struct(">Q")
+_F32_LE = struct.Struct("<f")
+_V2_PREFIX = V2_MAC_DOMAIN + _U32_BE.pack(1) + bytes([WIRE_VERSION_V2])
+_V2_U64_LEN = _U32_BE.pack(8)
+_VARINT_SMALL = tuple(bytes([i]) for i in range(128))
+
 
 @dataclass(frozen=True)
 class ResourceLimits:
@@ -90,6 +97,8 @@ class Envelope:
 
 def _enc_varint(value: int) -> bytes:
     """Encode an unsigned integer as a postcard variable-length integer."""
+    if 0 <= value < 128:
+        return _VARINT_SMALL[value]
     if value < 0:
         raise WireDecodeError(f"negative varint: {value}")
     out = bytearray()
@@ -104,21 +113,30 @@ def _enc_varint(value: int) -> bytes:
 
 
 def _dec_varint(buf: memoryview, offset: int) -> tuple[int, int]:
-    """Decode a postcard varint; return (value, new_offset). Caps at 5 bytes (u32)."""
-    return _dec_varint_n(buf, offset, max_bytes=5)
+    """Decode a canonical postcard u32 varint; return (value, new_offset)."""
+    return _dec_varint_n(buf, offset, max_bytes=5, max_bits=32)
 
 
 def _dec_varint_u64(buf: memoryview, offset: int) -> tuple[int, int]:
-    """Decode a postcard varint capped at 10 bytes (u64).
+    """Decode a canonical postcard u64 varint; return (value, new_offset).
 
     Postcard uses the same LEB128 layout regardless of width; the cap is
-    what changes. v0.2's ``ChunkFrame.stream_id`` is a u64 and needs the
-    wider variant.
+    what changes. v0.2's ``ChunkFrame.stream_id`` and ``EnvelopeV2.issued_at_ms``
+    are u64 and need the wider variant.
     """
-    return _dec_varint_n(buf, offset, max_bytes=10)
+    return _dec_varint_n(buf, offset, max_bytes=10, max_bits=64)
 
 
-def _dec_varint_n(buf: memoryview, offset: int, *, max_bytes: int) -> tuple[int, int]:
+def _dec_varint_n(
+    buf: memoryview,
+    offset: int,
+    *,
+    max_bytes: int,
+    max_bits: int | None = None,
+) -> tuple[int, int]:
+    if max_bits is None:
+        max_bits = 32 if max_bytes == 5 else (64 if max_bytes == 10 else max_bytes * 7)
+    max_last_low = (1 << (max_bits - 7 * (max_bytes - 1))) - 1
     value = 0
     shift = 0
     for byte_count in range(max_bytes):
@@ -126,12 +144,17 @@ def _dec_varint_n(buf: memoryview, offset: int, *, max_bytes: int) -> tuple[int,
             raise WireDecodeError("varint truncated")
         byte = buf[offset]
         offset += 1
-        value |= (byte & 0x7F) << shift
+        low = byte & 0x7F
+        if byte_count == max_bytes - 1 and (low > max_last_low or (byte & 0x80)):
+            raise WireDecodeError(f"varint overflow (> u{max_bits})")
+        value |= low << shift
         if not (byte & 0x80):
+            # Reject non-canonical overlong encodings (trailing zero groups),
+            # matching zc's wire_v2 varint decoder bit-for-bit.
+            if byte_count > 0 and low == 0:
+                raise WireDecodeError("non-canonical varint encoding (trailing zero group)")
             return value, offset
         shift += 7
-        if byte_count == max_bytes - 1 and (byte & 0x80):
-            raise WireDecodeError(f"varint overflow (> {max_bytes} bytes)")
     raise WireDecodeError("varint did not terminate")
 
 
@@ -142,21 +165,29 @@ def encode_envelope(env: Envelope) -> bytes:
     """Serialise *env* into postcard-encoded bytes byte-compatible with the Rust crate."""
     if env.version != WIRE_VERSION_V1:
         raise WireDecodeError(f"unsupported wire version: {env.version}")
-    out = bytearray()
-    # WireVersion::V1 → variant index 0 → single byte 0x00
-    out.append(WIRE_VERSION_V1)
-    _append_string(out, env.job_id)
-    _append_string(out, env.tenant_id)
-    _append_bytes(out, env.callable)
-    _append_bytes(out, env.args)
     if len(env.hmac) != 32:
         raise WireDecodeError("hmac must be 32 bytes")
-    out.extend(env.hmac)
-    out.extend(struct.pack("<f", env.resource_limits.cpus))
-    out.extend(_enc_varint(env.resource_limits.memory_mb))
-    out.extend(_enc_varint(env.resource_limits.gpus))
-    out.extend(_enc_varint(env.resource_limits.timeout_seconds))
-    return bytes(out)
+    job_b = env.job_id.encode("utf-8")
+    tenant_b = env.tenant_id.encode("utf-8")
+    # Single-allocation join avoids bytearray growth + trailing bytes(out) copy.
+    return b"".join(
+        (
+            _VARINT_SMALL[WIRE_VERSION_V1],
+            _enc_varint(len(job_b)),
+            job_b,
+            _enc_varint(len(tenant_b)),
+            tenant_b,
+            _enc_varint(len(env.callable)),
+            env.callable,
+            _enc_varint(len(env.args)),
+            env.args,
+            env.hmac,
+            _F32_LE.pack(env.resource_limits.cpus),
+            _enc_varint(env.resource_limits.memory_mb),
+            _enc_varint(env.resource_limits.gpus),
+            _enc_varint(env.resource_limits.timeout_seconds),
+        )
+    )
 
 
 def decode_envelope(raw: bytes) -> Envelope:
@@ -199,12 +230,6 @@ def decode_envelope(raw: bytes) -> Envelope:
             timeout_seconds=int(timeout_seconds),
         ),
     )
-
-
-def _append_string(out: bytearray, value: str) -> None:
-    data = value.encode("utf-8")
-    out.extend(_enc_varint(len(data)))
-    out.extend(data)
 
 
 def _append_bytes(out: bytearray, value: bytes) -> None:
@@ -315,18 +340,27 @@ def peek_version(raw: bytes) -> int:
 
 def encode_envelope_v2(env: EnvelopeV2) -> bytes:
     """Serialise a v2 envelope: v1 layout with ``issued_at_ms`` (varint u64) after tenant_id."""
-    out = bytearray([WIRE_VERSION_V2])
-    _append_string(out, env.job_id)
-    _append_string(out, env.tenant_id)
-    out.extend(_enc_varint(env.issued_at_ms))
-    _append_bytes(out, env.callable)
-    _append_bytes(out, env.args)
-    out.extend(env.hmac)
-    out.extend(struct.pack("<f", env.resource_limits.cpus))
-    out.extend(_enc_varint(env.resource_limits.memory_mb))
-    out.extend(_enc_varint(env.resource_limits.gpus))
-    out.extend(_enc_varint(env.resource_limits.timeout_seconds))
-    return bytes(out)
+    job_b = env.job_id.encode("utf-8")
+    tenant_b = env.tenant_id.encode("utf-8")
+    return b"".join(
+        (
+            _VARINT_SMALL[WIRE_VERSION_V2],
+            _enc_varint(len(job_b)),
+            job_b,
+            _enc_varint(len(tenant_b)),
+            tenant_b,
+            _enc_varint(env.issued_at_ms),
+            _enc_varint(len(env.callable)),
+            env.callable,
+            _enc_varint(len(env.args)),
+            env.args,
+            env.hmac,
+            _F32_LE.pack(env.resource_limits.cpus),
+            _enc_varint(env.resource_limits.memory_mb),
+            _enc_varint(env.resource_limits.gpus),
+            _enc_varint(env.resource_limits.timeout_seconds),
+        )
+    )
 
 
 def decode_envelope_v2(raw: bytes) -> EnvelopeV2:
@@ -368,7 +402,7 @@ def decode_envelope_v2(raw: bytes) -> EnvelopeV2:
 
 
 def _frame(data: bytes) -> bytes:
-    return struct.pack(">I", len(data)) + data
+    return _U32_BE.pack(len(data)) + data
 
 
 def compute_hmac_v2(
@@ -384,18 +418,22 @@ def compute_hmac_v2(
 
     Field order: version (1 byte), tenant_id, job_id, issued_at_ms (8 bytes BE),
     callable, args. Length framing means bytes cannot be shifted between fields.
+    Updates the HMAC incrementally to avoid copying multi-MB payloads.
     """
-    mac = _hmac.new(hmac_key, digestmod=sha256)
-    mac.update(V2_MAC_DOMAIN)
-    for part in (
-        bytes([WIRE_VERSION_V2]),
-        tenant_id.encode("utf-8"),
-        job_id.encode("utf-8"),
-        struct.pack(">Q", issued_at_ms),
-        bytes(callable_bytes),
-        bytes(args),
-    ):
-        mac.update(_frame(part))
+    pack_u32 = _U32_BE.pack
+    tenant_b = tenant_id.encode("utf-8")
+    job_b = job_id.encode("utf-8")
+    mac = _hmac.new(hmac_key, _V2_PREFIX, sha256)
+    mac.update(pack_u32(len(tenant_b)))
+    mac.update(tenant_b)
+    mac.update(pack_u32(len(job_b)))
+    mac.update(job_b)
+    mac.update(_V2_U64_LEN)
+    mac.update(_U64_BE.pack(issued_at_ms))
+    mac.update(pack_u32(len(callable_bytes)))
+    mac.update(callable_bytes)
+    mac.update(pack_u32(len(args)))
+    mac.update(args)
     return mac.digest()
 
 
@@ -442,27 +480,6 @@ class ChunkFrame:
             raise WireDecodeError(f"stream_id out of range: {self.stream_id}")
         if self.seq < 0 or self.seq > 0xFFFF_FFFF:
             raise WireDecodeError(f"seq out of range: {self.seq}")
-
-
-def _append_option_string(out: bytearray, value: str | None) -> None:
-    """Postcard Option<String>: 0x00 = None; 0x01 + length-prefixed UTF-8."""
-    if value is None:
-        out.append(0x00)
-        return
-    out.append(0x01)
-    _append_string(out, value)
-
-
-def _read_option_string(buf: memoryview, offset: int) -> tuple[str | None, int]:
-    if offset >= len(buf):
-        raise WireDecodeError("Option<String> tag truncated")
-    tag = buf[offset]
-    offset += 1
-    if tag == 0:
-        return None, offset
-    if tag != 1:
-        raise WireDecodeError(f"unexpected Option<String> tag: {tag}")
-    return _read_string(buf, offset)
 
 
 def encode_chunk_frame(c: ChunkFrame) -> bytes:

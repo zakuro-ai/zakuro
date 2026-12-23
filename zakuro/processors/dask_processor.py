@@ -6,12 +6,32 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import cloudpickle
 
+from zakuro._net import format_url
 from zakuro.processors.base import Processor, ProcessorConfig
 
 if TYPE_CHECKING:
     from distributed import Client
 
     from zakuro.compute import Compute
+
+
+def _execute_serialized_task(
+    serialized_func: bytes,
+    task_args: tuple[Any, ...],
+    task_kwargs: dict[str, Any],
+) -> Any:
+    """Top-level Dask worker entrypoint for a cloudpickled callable."""
+    func = cloudpickle.loads(serialized_func)
+    return func(*task_args, **task_kwargs)
+
+
+def _call_scattered_func(
+    func: Any,
+    task_args: tuple[Any, ...],
+    task_kwargs: dict[str, Any],
+) -> Any:
+    """Invoke a pre-scattered callable on a Dask worker without per-task unpickling."""
+    return func(*task_args, **task_kwargs)
 
 
 class DaskProcessor(Processor):
@@ -54,8 +74,8 @@ class DaskProcessor(Processor):
 
         from distributed import Client
 
-        # Dask uses tcp:// scheme internally
-        address = f"tcp://{self._config.host}:{self._config.port}"
+        # Dask uses tcp:// scheme internally (IPv6-safe bracketing)
+        address = format_url("tcp", self._config.host, self._config.port)
 
         self._client = Client(address)
         self._connected = True
@@ -84,15 +104,9 @@ class DaskProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
-        def _execute_task(
-            serialized_func: bytes, task_args: tuple[Any, ...], task_kwargs: dict[str, Any]
-        ) -> Any:
-            func = cloudpickle.loads(serialized_func)
-            return func(*task_args, **task_kwargs)
-
         # Submit task and get result
         future = self._client.submit(
-            _execute_task,
+            _execute_serialized_task,
             func_bytes,
             args,
             kwargs,
@@ -135,22 +149,27 @@ class DaskProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
+        if not batch_args:
+            if batch_kwargs is not None and len(batch_kwargs) != 0:
+                raise ValueError("batch_args and batch_kwargs must have the same length")
+            return []
+
         if batch_kwargs is None:
             batch_kwargs = [{} for _ in batch_args]
-
-        def _execute_task(
-            serialized_func: bytes, task_args: tuple[Any, ...], task_kwargs: dict[str, Any]
-        ) -> Any:
-            func = cloudpickle.loads(serialized_func)
-            return func(*task_args, **task_kwargs)
+        elif len(batch_kwargs) != len(batch_args):
+            raise ValueError("batch_args and batch_kwargs must have the same length")
 
         resources = self._build_dask_resources()
 
-        # Submit all tasks
+        # Scatter the callable once with broadcast=True so large closures are
+        # transmitted and unpickled once per worker instead of once per task.
+        func = cloudpickle.loads(func_bytes)
+        func_future = self._client.scatter(func, broadcast=True)
+
         futures = [
             self._client.submit(
-                _execute_task,
-                func_bytes,
+                _call_scattered_func,
+                func_future,
                 args,
                 kwargs,
                 resources=resources,
@@ -178,7 +197,11 @@ class DaskProcessor(Processor):
         if not self._connected or self._client is None:
             raise RuntimeError("Processor not connected. Use as context manager.")
 
-        func = cloudpickle.loads(func_bytes)
+        if not iterables:
+            return []
 
-        futures = self._client.map(func, iterables)
+        func = cloudpickle.loads(func_bytes)
+        resources = self._build_dask_resources()
+
+        futures = self._client.map(func, iterables, resources=resources)
         return cast("list[Any]", self._client.gather(futures))

@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from zakuro._net import format_url, split_host_port
+
 if TYPE_CHECKING:
     pass
 
@@ -14,19 +16,31 @@ if TYPE_CHECKING:
 _DIRECT_SCHEMES = ("spark", "ray", "dask", "tcp", "quic", "zakuro", "http", "https")
 
 
-def _is_loopback_authority(authority: str) -> bool:
-    host = authority.split("@")[-1].rsplit(":", 1)[0].strip("[]")
-    return host in ("127.0.0.1", "localhost", "::1", "")
-
-
-def _looks_like_ip(authority: str) -> bool:
+def _is_loopback_host(host: str) -> bool:
     import ipaddress
 
-    host = authority.split("@")[-1].rsplit(":", 1)[0].strip("[]")
+    lowered = host.lower()
+    if lowered in ("localhost", ""):
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_ip_host(host: str) -> bool:
+    import ipaddress
+
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
+        if "%" in host:
+            try:
+                ipaddress.ip_address(host.split("%", 1)[0])
+                return True
+            except ValueError:
+                return False
         return False
 
 
@@ -52,20 +66,23 @@ def reject_direct_addressing(uri: str) -> None:
     loop with no broker, and nothing else.
     """
     import os
+    from urllib.parse import urlsplit
 
     if os.environ.get("ZAKURO_ALLOW_DIRECT") == "1":
         return
     if "://" not in uri:
         return
-    scheme, authority = uri.split("://", 1)
-    scheme = scheme.lower()
-    authority = authority.rstrip("/")
+    parts = urlsplit(uri)
+    scheme = parts.scheme.lower()
+    if "\\" in parts.netloc:
+        raise ValueError(f"{uri!r} contains an invalid authority.")
+    host = (parts.hostname or "").lower()
 
     # Loopback is allowed for ANY scheme: a cluster or worker on 127.0.0.1 is
     # this machine's own, nothing else can reach it, and driving it from inside
     # the node is exactly how a job that arrived through zc is meant to run.
     # The rule is about reaching ACROSS the mesh, not about local transports.
-    if _is_loopback_authority(authority):
+    if _is_loopback_host(host):
         return
 
     if scheme in _DIRECT_SCHEMES:
@@ -76,11 +93,7 @@ def reject_direct_addressing(uri: str) -> None:
             "zk.Compute(uri=node.uri) for a node from zk.nodes(), or "
             "ZAKURO_ALLOW_DIRECT=1 for a local dev loop."
         )
-    if (
-        scheme in ("zc", "broker")
-        and _looks_like_ip(authority)
-        and not _is_loopback_authority(authority)
-    ):
+    if scheme in ("zc", "broker") and _is_ip_host(host) and not _is_loopback_host(host):
         raise ValueError(
             f"{uri!r} addresses a node by IP. An address is not an identity: "
             "use zc://node-<fingerprint>, which survives the node moving and "
@@ -210,15 +223,15 @@ class Compute:
                 # A NodeInfo already carries its endpoint, so the common case
                 # -- looping over `nodes()` -- needs no lookup at all.
                 node = self._node if isinstance(self._node, NodeInfo) else resolve_node(self.uri)
-                host, _, port = node.endpoint.partition(":")
+                host, port = split_host_port(node.endpoint, default_port=9000)
                 self.host = host
-                self.port = int(port or 9000)
+                self.port = port if port is not None else 9000
                 self._node = node
                 # Rewrite the URI to the concrete endpoint as well. Everything
                 # downstream (processor selection, ProcessorConfig.from_uri)
                 # re-parses `uri`, and a fingerprint left in the authority is
                 # read as a hostname.
-                self.uri = f"zc://{host}:{self.port}"
+                self.uri = format_url("zc", self.host, self.port)
                 return
 
             # Parse URI to extract host/port for backward compatibility
@@ -232,7 +245,7 @@ class Compute:
                 self.port = config.port
         elif self.host is not None:
             # Build URI from host/port - use broker by default
-            self.uri = f"zc://{self.host}:{self.port}"
+            self.uri = format_url("zc", self.host, self.port)
 
     def _verify_reachable(self) -> None:
         """Probe host:port; raise ConnectionError on failure.
@@ -296,7 +309,8 @@ class Compute:
                 stacklevel=2,
             )
             return "zc://in-process"
-        return f"http://{self.host}:{self.port}"
+        scheme = "https" if self.scheme == "https" else "http"
+        return format_url(scheme, self.host, self.port)
 
     def memory_bytes(self) -> int:
         """Convert memory string to bytes. Raises if no memory is set."""
@@ -345,22 +359,42 @@ class Compute:
         finally:
             client.close()
 
-        # Validate resources against what the worker reports
-        available_cpus = info.get("cpus_available")
+        # Validate resources against what the worker reports (nested `resources`
+        # dict on live HTTP/QUIC workers, or flat top-level fields).
+        raw_res = info.get("resources")
+        res = raw_res if isinstance(raw_res, dict) else info
+
+        available_cpus = (
+            res["cpus_available"]
+            if res.get("cpus_available") is not None
+            else info.get("cpus_available")
+        )
         if available_cpus is not None and self.cpus > available_cpus:
             raise RuntimeError(
                 f"Insufficient CPUs: requested {self.cpus}, available {available_cpus}"
             )
 
-        available_memory = info.get("memory_available")
-        if available_memory is not None and self.memory_bytes() > available_memory:
+        available_memory = (
+            res["memory_available"]
+            if res.get("memory_available") is not None
+            else info.get("memory_available")
+        )
+        if (
+            self.memory is not None
+            and available_memory is not None
+            and self.memory_bytes() > available_memory
+        ):
             raise RuntimeError(
                 f"Insufficient memory: requested {self.memory} "
                 f"({self.memory_bytes()} bytes), "
                 f"available {available_memory} bytes"
             )
 
-        available_gpus = info.get("gpus_available")
+        available_gpus = (
+            res["gpus_available"]
+            if res.get("gpus_available") is not None
+            else info.get("gpus_available")
+        )
         if available_gpus is not None and self.gpus > available_gpus:
             raise RuntimeError(
                 f"Insufficient GPUs: requested {self.gpus}, available {available_gpus}"

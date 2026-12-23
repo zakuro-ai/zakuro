@@ -16,9 +16,9 @@ Design notes:
     - ``worker_id``  — bounded (~tens);
     - ``path`` / ``method`` — enumerated by FastAPI routes.
 * :func:`mount_metrics_endpoint` registers ``/metrics`` on a FastAPI app
-  with appropriate ``text/plain; version=0.0.4`` content-type. Auth is
-  the caller's responsibility — once RFC 0002 lands, gate it on the
-  ``metrics:read`` JWT scope.
+  with appropriate ``text/plain; version=0.0.4`` content-type and gates it on
+  the ``metrics:read`` JWT scope (a no-op when ``ZAKURO_AUTH_REQUIRED`` is
+  unset).
 """
 
 from __future__ import annotations
@@ -131,15 +131,26 @@ def is_enabled() -> bool:
 def mount_metrics_endpoint(app: Any, *, path: str = "/metrics") -> None:
     """Mount ``GET <path>`` on the FastAPI ``app`` returning Prometheus exposition.
 
+    Gated on the ``metrics:read`` JWT scope via
+    :func:`zakuro.auth.middleware.require_jwt_scope` (no-op when
+    ``ZAKURO_AUTH_REQUIRED`` is unset; returns HTTP 401 without a valid
+    ``metrics:read`` bearer token when auth is required).
+
     No-op when ``prometheus_client`` is not installed — the endpoint is not
     added so a probe that hits it gets a 404, which is the right signal
     that metrics are off (rather than a degraded 200 with empty body).
     """
     if not _ENABLED:
         return
-    from fastapi import Response
+    from fastapi import Depends, Response
 
-    @app.get(path, include_in_schema=False)
+    from zakuro.auth.middleware import require_jwt_scope
+
+    @app.get(
+        path,
+        include_in_schema=False,
+        dependencies=[Depends(require_jwt_scope("metrics:read"))],
+    )
     def _metrics() -> Response:
         return Response(
             content=generate_latest(REGISTRY),

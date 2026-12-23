@@ -14,6 +14,7 @@ take ``[0]``.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -103,7 +104,7 @@ def _max_skew_s() -> float:
         value = float(raw) if raw else float(DEFAULT_MAX_SKEW_S)
     except ValueError:
         return float(DEFAULT_MAX_SKEW_S)
-    return value if value > 0 else float(DEFAULT_MAX_SKEW_S)
+    return value if math.isfinite(value) and value > 0 else float(DEFAULT_MAX_SKEW_S)
 
 
 def _accept_v1() -> bool:
@@ -144,13 +145,9 @@ def unwrap_payload(raw: bytes) -> tuple[bytes, Envelope | EnvelopeV2 | None]:
     and (unless ``ZAKURO_WIRE_ACCEPT_V1=0``) v1 envelopes; v2 adds a freshness
     window and a replay cache (ZAK-0020).
     """
-    from zakuro.worker.posture import _DEFAULT_MAX_PAYLOAD, StartupConfigError, max_payload_bytes
+    from zakuro.worker.posture import payload_cap_or_default
 
-    try:
-        cap = max_payload_bytes()
-    except StartupConfigError:  # malformed cap at request time -- fail closed
-        cap = _DEFAULT_MAX_PAYLOAD
-    if len(raw) > cap:
+    if len(raw) > payload_cap_or_default():
         raise EnvelopeRejectedError("size")
 
     mode = wire_mode()

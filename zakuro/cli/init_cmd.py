@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import sys
 from typing import cast
+from urllib.parse import urlsplit
 
 from zakuro.cli import doctor_cmd, prompts, zc_installer
 from zakuro.config import Config, load_user_config, write_user_config
@@ -41,6 +42,8 @@ def run(args: argparse.Namespace) -> int:
             default_port=Config().default_port,
             auth_token=None,
             tailscale_enabled=existing.tailscale_enabled,
+            hub_url=existing.hub_url,
+            cache_dir=existing.cache_dir,
         )
     else:
         dashboard_url = _resolve_dashboard_url(args, existing, interactive)
@@ -51,11 +54,14 @@ def run(args: argparse.Namespace) -> int:
             return 2
 
         host, port = _split_dashboard_url(dashboard_url)
+        normalized_hub = _normalize_hub_url(dashboard_url)
         new_cfg = Config(
             default_host=host,
             default_port=port,
             auth_token=api_key,
             tailscale_enabled=existing.tailscale_enabled,
+            hub_url=normalized_hub,
+            cache_dir=existing.cache_dir,
         )
 
         if _resolve_install_zc(args, interactive):
@@ -74,8 +80,8 @@ def run(args: argparse.Namespace) -> int:
     if mode == "distributed":
         print(
             "\nTo use `zc` in this shell:\n"
-            f'  export ZAKURO_API_KEY="$(zakuro config get auth_token)"\n'
-            f'  export ZAKURO_API_URL="https://{new_cfg.default_host}"\n'
+            '  export ZAKURO_API_KEY="$(zakuro config get auth_token)"\n'
+            f'  export ZAKURO_API_URL="{new_cfg.hub_url}"\n'
             "(Add these to your shell rc to persist.)\n"
         )
 
@@ -112,11 +118,12 @@ def _resolve_dashboard_url(
     if not interactive:
         print("error: --dashboard-url is required for distributed mode", file=sys.stderr)
         return None
-    default_url = (
-        f"https://{existing.default_host}"
-        if existing.auth_token and existing.default_host != "localhost"
-        else "https://hub.zakuro-ai.com"
-    )
+    if existing.hub_url and existing.hub_url != Config().hub_url:
+        default_url = existing.hub_url
+    elif existing.auth_token and existing.default_host != "localhost":
+        default_url = f"https://{existing.default_host}"
+    else:
+        default_url = Config().hub_url
     return prompts.ask("Dashboard URL", default=default_url)
 
 
@@ -142,6 +149,19 @@ def _resolve_install_zc(args: argparse.Namespace, interactive: bool) -> bool:
     return prompts.confirm("Install the `zc` broker CLI now?", default=True)
 
 
+def _normalize_hub_url(url: str) -> str:
+    """Normalize a dashboard URL while preserving its scheme and non-default port."""
+    trimmed = url.strip().rstrip("/")
+    if not trimmed:
+        return Config().hub_url
+    candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
+    parts = urlsplit(candidate)
+    if not parts.netloc:
+        return trimmed
+    base = f"{parts.scheme}://{parts.netloc}{parts.path}".rstrip("/")
+    return base
+
+
 def _split_dashboard_url(url: str) -> tuple[str, int]:
     """Extract host and port from a dashboard URL.
 
@@ -149,14 +169,15 @@ def _split_dashboard_url(url: str) -> tuple[str, int]:
         https://hub.zakuro-ai.com        -> ("hub.zakuro-ai.com", 9000)
         https://broker.example.com:9100  -> ("broker.example.com", 9100)
     """
-    cleaned = url.replace("https://", "").replace("http://", "").rstrip("/")
-    if ":" in cleaned:
-        host, port_str = cleaned.split(":", 1)
-        try:
-            return host, int(port_str)
-        except ValueError:
-            return host, 9000
-    return cleaned, 9000
+    trimmed = url.strip().rstrip("/")
+    candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
+    parts = urlsplit(candidate)
+    host = parts.hostname or ""
+    try:
+        port = parts.port or 9000
+    except ValueError:
+        port = 9000
+    return host, port
 
 
 # Starter config for ``zakuro init --path PATH`` (the public 0.2.24 CLI's

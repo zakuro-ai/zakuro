@@ -20,6 +20,14 @@ if TYPE_CHECKING:
 _SENTRY_INITIALISED = False
 
 
+_DEFAULT_CLIENT_TIMEOUT = httpx.Timeout(
+    connect=10.0,
+    read=300.0,  # 5 min for long computations
+    write=60.0,
+    pool=10.0,
+)
+
+
 class ZakuroClient:
     """
     HTTP client for worker communication.
@@ -48,6 +56,7 @@ class ZakuroClient:
         self._config = config
         self._client: httpx.Client | None = None
         self._pooled_client: httpx.Client | None = None
+        self._timeout: httpx.Timeout = _DEFAULT_CLIENT_TIMEOUT
 
     @property
     def config(self) -> Config:
@@ -64,30 +73,25 @@ class ZakuroClient:
         if self._client is None:
             import os
 
-            from zakuro.client_tls import build_client_ssl_context, load_client_tls
             from zakuro.mesh import proxy_for
             from zakuro.processors._http_pool import shared_client, shared_client_with_tls
 
             # Opt-in mTLS (ZAKURO_CLIENT_CERT_DIR); otherwise reuse the pooled
             # default SSLContext so direct worker calls do not open and tear down
             # a fresh TCP connection + CA bundle parse on every RPC.
-            material = load_client_tls()
-            timeout = httpx.Timeout(
-                connect=10.0,
-                read=300.0,  # 5 min for long computations
-                write=60.0,
-                pool=10.0,
-            )
+            cert_dir = os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None
+            timeout = self._timeout
             proxy = proxy_for(str(self._compute.host or ""))
-            if material is not None:
-                cert_dir = os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None
+            if cert_dir is not None:
+                from zakuro.client_tls import require_client_ssl_context
+
                 pooled = shared_client_with_tls(
                     self._compute.endpoint,
                     self._auth_headers(),
                     proxy,
                     timeout,
                     verify_key=cert_dir,
-                    ssl_context=build_client_ssl_context(*material),
+                    ssl_context_factory=require_client_ssl_context,
                 )
             else:
                 pooled = shared_client(
@@ -117,22 +121,17 @@ class ZakuroClient:
         headers: dict[str, str] = {}
         token = self.config.auth_token or api_key()
         if token:
+            from zakuro.security import ensure_secure_for_key
+
+            ensure_secure_for_key(self._compute.endpoint)
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
     def _requirements(self) -> dict[str, Any]:
         """The Compute spec, in the shape the broker routes on."""
-        from zakuro.processors.broker import DEFAULT_MEMORY_BYTES
+        from zakuro.processors.broker import build_resource_requirements
 
-        compute = self._compute
-        return {
-            "cpus": compute.cpus,
-            "memory_bytes": (
-                compute.memory_bytes() if compute.memory is not None else DEFAULT_MEMORY_BYTES
-            ),
-            "gpus": compute.gpus,
-            "estimated_duration_secs": 1.0,
-        }
+        return build_resource_requirements(self._compute)
 
     def execute(self, payload: bytes, extra_headers: dict[str, str] | None = None) -> bytes:
         """
@@ -162,6 +161,7 @@ class ZakuroClient:
             "/execute",
             content=wrap_payload(payload),
             headers=headers,
+            timeout=self._timeout,
         )
         response.raise_for_status()
         return response.content
@@ -169,14 +169,14 @@ class ZakuroClient:
     def ping(self) -> bool:
         """Check worker health."""
         try:
-            response = self.client.get("/health")
+            response = self.client.get("/health", timeout=self._timeout)
             return response.status_code == 200
         except httpx.HTTPError:
             return False
 
     def info(self) -> dict:
         """Get worker information."""
-        response = self.client.get("/info")
+        response = self.client.get("/info", timeout=self._timeout)
         response.raise_for_status()
         return cast("dict[Any, Any]", response.json())
 

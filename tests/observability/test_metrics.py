@@ -76,11 +76,12 @@ def test_record_auth_failure_increments_counter() -> None:
     assert 'zakuro_auth_failure_total{reason="bad_scope",tenant_id="tenant-acme"} 1.0' in body
 
 
-def test_mount_metrics_endpoint_serves_exposition() -> None:
+def test_mount_metrics_endpoint_serves_exposition(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    monkeypatch.delenv("ZAKURO_AUTH_REQUIRED", raising=False)
     app = FastAPI()
     obs_metrics.init_metrics()
     obs_metrics.mount_metrics_endpoint(app)
@@ -91,6 +92,87 @@ def test_mount_metrics_endpoint_serves_exposition() -> None:
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/plain")
     assert "zakuro_worker_queue_depth" in resp.text
+
+
+def test_mount_metrics_endpoint_enforces_jwt_scope_when_auth_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jwt")
+    pytest.importorskip("cryptography")
+    import time
+
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    private = Ed25519PrivateKey.generate()
+    private_pem = private.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    public_pem = private.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+    monkeypatch.setenv("ZAKURO_AUTH_REQUIRED", "1")
+    monkeypatch.setenv("ZAKURO_JWT_PUBLIC_KEY_PEM", public_pem.decode())
+    monkeypatch.setenv("ZAKURO_WORKER_ID", "worker-1")
+
+    def _issue(scopes: list[str], *, exp_delta: int = 900, worker_id: str = "worker-1") -> str:
+        now = int(time.time())
+        return str(
+            pyjwt.encode(
+                {
+                    "aud": "zakuro-worker",
+                    "exp": now + exp_delta,
+                    "nbf": now,
+                    "jti": "j-metrics",
+                    "tenant_id": "tenant-acme",
+                    "worker_id": worker_id,
+                    "scopes": scopes,
+                },
+                private_pem,
+                algorithm="EdDSA",
+            )
+        )
+
+    app = FastAPI()
+    obs_metrics.init_metrics()
+    obs_metrics.mount_metrics_endpoint(app)
+    obs_metrics.set_worker_queue_depth("worker-1", 5)
+
+    client = TestClient(app)
+
+    # Unauthenticated request must be refused without leaking metrics.
+    no_auth = client.get("/metrics")
+    assert no_auth.status_code == 401
+    assert "zakuro_worker_queue_depth" not in no_auth.text
+
+    # Wrong scope (exec:fn / worker:info), expired token, wrong worker, or garbage -> 401.
+    for bad_token in (
+        "not-a-jwt",
+        _issue(["exec:fn"]),
+        _issue(["worker:info"]),
+        _issue(["metrics:read"], exp_delta=-60),
+        _issue(["metrics:read"], worker_id="other-worker"),
+    ):
+        resp = client.get("/metrics", headers={"Authorization": f"Bearer {bad_token}"})
+        assert resp.status_code == 401
+        assert "zakuro_worker_queue_depth" not in resp.text
+
+    # Valid metrics:read JWT succeeds.
+    ok = client.get(
+        "/metrics",
+        headers={"Authorization": f"Bearer {_issue(['metrics:read'])}"},
+    )
+    assert ok.status_code == 200
+    assert ok.headers["content-type"].startswith("text/plain")
+    assert "zakuro_worker_queue_depth" in ok.text
 
 
 def test_metric_names_follow_prometheus_conventions() -> None:

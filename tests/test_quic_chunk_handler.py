@@ -112,3 +112,82 @@ def test_signed_reassembled_stream_executes(monkeypatch: pytest.MonkeyPatch) -> 
     status, body = _run(proto, frames[-1])
     assert status == STAT_OK
     assert cloudpickle.loads(body) == 25
+
+
+def test_chunk_tenant_cleanup_on_error_and_gc_allows_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evicted or GC-reaped chunk streams release tenant ownership with zero leak."""
+    from zakuro.wire.streaming import ChunkReassembler
+
+    clock = [100.0]
+    monkeypatch.setattr("zakuro.wire.streaming.time.monotonic", lambda: clock[0])
+
+    proto = _protocol()
+    proto._reassembler = ChunkReassembler(max_stream_bytes=4096, stream_timeout=5.0)
+    payload_a = cloudpickle.dumps({"func": _square, "args": (6,)})
+    payload_b = cloudpickle.dumps({"func": _square, "args": (9,)})
+
+    # 1) Cross-tenant chunk on active stream is rejected without disturbing owner or
+    #    binding attacker's quic_stream_id to owner's chunk stream_id.
+    frames_a = _chunks(payload_a, stream_id=50, size=32)
+    assert asyncio.run(
+        proto._handle_chunk(frames_a[0], quic_stream_id=4, jwt_tenant="tenant-a")
+    ) == (STAT_CHUNK_ACK, b"")
+    bad_status, bad_body = asyncio.run(
+        proto._handle_chunk(frames_a[1], quic_stream_id=8, jwt_tenant="tenant-b")
+    )
+    assert bad_status == STAT_PROTOCOL_ERROR
+    assert b"tenant mismatch" in bad_body
+    assert 8 not in proto._chunk_stream_map()
+    for frame in frames_a[1:-1]:
+        assert asyncio.run(proto._handle_chunk(frame, quic_stream_id=4, jwt_tenant="tenant-a")) == (
+            STAT_CHUNK_ACK,
+            b"",
+        )
+    ok_status, ok_body = asyncio.run(
+        proto._handle_chunk(frames_a[-1], quic_stream_id=4, jwt_tenant="tenant-a")
+    )
+    assert ok_status == STAT_OK
+    assert cloudpickle.loads(ok_body) == 36
+
+    # 2) StreamingError (bad seq) evicts tenant binding -> tenant-b can reuse stream_id=51.
+    frames_err = _chunks(payload_a, stream_id=51, size=32)
+    assert asyncio.run(proto._handle_chunk(frames_err[0], jwt_tenant="tenant-a")) == (
+        STAT_CHUNK_ACK,
+        b"",
+    )
+    err_status, _ = asyncio.run(
+        proto._handle_chunk(frames_err[-1], jwt_tenant="tenant-a")
+    )  # skipped seq -> ChunkOrderError
+    assert err_status == STAT_PROTOCOL_ERROR
+    assert proto._reassembler.active_streams == 0
+
+    frames_b = _chunks(payload_b, stream_id=51, size=32)
+    for frame in frames_b[:-1]:
+        assert asyncio.run(proto._handle_chunk(frame, jwt_tenant="tenant-b")) == (
+            STAT_CHUNK_ACK,
+            b"",
+        )
+    status_b, body_b = asyncio.run(proto._handle_chunk(frames_b[-1], jwt_tenant="tenant-b"))
+    assert status_b == STAT_OK
+    assert cloudpickle.loads(body_b) == 81
+
+    # 3) GC-reaped idle stream releases tenant binding -> tenant-b can reuse stream_id=52.
+    frames_idle = _chunks(payload_a, stream_id=52, size=32)
+    assert asyncio.run(proto._handle_chunk(frames_idle[0], jwt_tenant="tenant-a")) == (
+        STAT_CHUNK_ACK,
+        b"",
+    )
+    clock[0] += 10.0  # past 5.0s stream_timeout
+    frames_b2 = _chunks(payload_b, stream_id=52, size=32)
+    for frame in frames_b2[:-1]:
+        assert asyncio.run(proto._handle_chunk(frame, jwt_tenant="tenant-b")) == (
+            STAT_CHUNK_ACK,
+            b"",
+        )
+    status_b2, body_b2 = asyncio.run(proto._handle_chunk(frames_b2[-1], jwt_tenant="tenant-b"))
+    assert status_b2 == STAT_OK
+    assert cloudpickle.loads(body_b2) == 81
+    assert proto._reassembler.active_streams == 0
+    proto._executor.shutdown(wait=True)

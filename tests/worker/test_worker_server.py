@@ -16,13 +16,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from zakuro import __version__
+from zakuro.worker import info as worker_info
 from zakuro.worker import server
 
 
 @pytest.fixture(autouse=True)
 def _fresh_gpu_probe(monkeypatch) -> None:
     """/info keeps what nvidia-smi said; each test starts without it."""
-    monkeypatch.setattr(server, "_GPU_PROBE", None)
+    monkeypatch.setattr(worker_info, "_GPU_PROBE", None)
 
 
 @pytest.fixture
@@ -173,7 +174,7 @@ def test_info_asks_again_later_when_no_gpu_answered(client: TestClient, monkeypa
     assert client.get("/info").json()["resources"]["gpus_total"] == 0
     assert len(calls) == 1, "not before its retry time"
 
-    monkeypatch.setattr(server, "_GPU_RETRY_SECS", 0.0)
+    monkeypatch.setattr(worker_info, "_GPU_RETRY_SECS", 0.0)
     monkeypatch.setattr(subprocess, "run", _probe_recorder(calls, "NVIDIA L4, 23034\n"))
     assert client.get("/info").json()["resources"]["gpus_total"] == 1
     assert len(calls) == 2
@@ -413,3 +414,36 @@ def test_execute_batch_propagates_user_exception_per_job(client: TestClient) -> 
     assert by_id[1] == 11
     assert isinstance(by_id[2], ValueError)
     assert by_id[3] == 13
+
+
+def test_execute_strict_wire_uses_single_executor_hop(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict-wire POST /execute fuses unwrap_payload + execute_function into 1 pool hop."""
+    from zakuro.wire.keys import wrap_payload
+
+    monkeypatch.setenv("ZAKURO_WIRE", "v2")
+    monkeypatch.setenv("ZAKURO_HMAC_KEY", "42" * 32)
+    monkeypatch.setenv("ZAKURO_TENANT_ID", "tenant-hop")
+
+    assert server.executor is not None
+    hops = {"n": 0}
+    orig_run = server.executor.run
+
+    async def counting_run(fn, arg):
+        hops["n"] += 1
+        return await orig_run(fn, arg)
+
+    monkeypatch.setattr(server.executor, "run", counting_run)
+
+    inner = cloudpickle.dumps({"func": lambda x: x + 5, "args": (37,), "kwargs": {}})
+    resp = client.post("/execute", content=wrap_payload(inner))
+    assert resp.status_code == 200
+    assert cloudpickle.loads(resp.content) == 42
+    assert hops["n"] == 1
+
+    # Unsigned body is still rejected with 401 in a single hop.
+    hops["n"] = 0
+    bad = client.post("/execute", content=inner)
+    assert bad.status_code == 401
+    assert hops["n"] == 1

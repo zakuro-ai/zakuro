@@ -8,6 +8,7 @@ import pytest
 from zakuro import Compute
 from zakuro.client import ZakuroClient
 from zakuro.config import Config
+from zakuro.security import InsecureTransportError
 
 
 def _client(handler, *, config: Config | None = None) -> ZakuroClient:
@@ -28,8 +29,10 @@ class TestConfigAndAuth:
         assert client.config.auth_token == "from-disk"
 
     def test_auth_token_becomes_bearer_header(self) -> None:
-        """A configured token is attached to every worker request."""
-        client = ZakuroClient(Compute(host="worker", verify=False), config=Config(auth_token="tok"))
+        """A configured token is attached to every worker request over a secure transport."""
+        client = ZakuroClient(
+            Compute(host="127.0.0.1", verify=False), config=Config(auth_token="tok")
+        )
         assert client._auth_headers() == {"Authorization": "Bearer tok"}
 
     def test_no_token_means_no_header(self, monkeypatch, tmp_path) -> None:
@@ -56,22 +59,86 @@ class TestConfigAndAuth:
         monkeypatch.setenv("ZAKURO_HOME", str(tmp_path))
         monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
         monkeypatch.delenv("ZAKURO_AUTH", raising=False)
-        client = ZakuroClient(Compute(host="worker", verify=False), config=Config())
+        client = ZakuroClient(Compute(host="127.0.0.1", verify=False), config=Config())
         assert client._auth_headers() == {"Authorization": "Bearer zk_from_file"}
 
     def test_a_configured_token_wins_over_the_file(self, monkeypatch, tmp_path) -> None:
         (tmp_path / "credentials").write_text("api_key: zk_from_file\n")
         monkeypatch.setenv("ZAKURO_HOME", str(tmp_path))
         client = ZakuroClient(
-            Compute(host="worker", verify=False), config=Config(auth_token="explicit")
+            Compute(host="127.0.0.1", verify=False), config=Config(auth_token="explicit")
         )
         assert client._auth_headers() == {"Authorization": "Bearer explicit"}
 
-    def test_client_is_built_once_and_reused(self) -> None:
+    def test_client_is_built_once_and_reused(self, monkeypatch, tmp_path) -> None:
         """The httpx client is pooled across calls, not rebuilt per request."""
-        client = ZakuroClient(Compute(host="worker", verify=False), config=Config())
+        monkeypatch.setenv("ZAKURO_HOME", str(tmp_path))
+        monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
+        monkeypatch.delenv("ZAKURO_AUTH", raising=False)
+        client = ZakuroClient(Compute(host="127.0.0.1", verify=False), config=Config())
         assert client.client is client.client
         client.close()
+
+    def test_cleartext_remote_http_refuses_explicit_token(self, monkeypatch) -> None:
+        """ZAKURO-0017: never send an API key over cleartext HTTP to a non-loopback host."""
+        monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+        client = ZakuroClient(
+            Compute(host="worker.example.test", port=3960, verify=False),
+            config=Config(auth_token="zk_secret"),
+        )
+        with pytest.raises(InsecureTransportError):
+            client._auth_headers()
+        with pytest.raises(InsecureTransportError):
+            _ = client.client
+
+    def test_cleartext_remote_http_refuses_credentials_file_token(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """ZAKURO-0017 also applies when the bearer token comes from credentials fallback."""
+        (tmp_path / "credentials").write_text("api_key: zk_from_file\n")
+        monkeypatch.setenv("ZAKURO_HOME", str(tmp_path))
+        monkeypatch.delenv("ZAKURO_API_KEY", raising=False)
+        monkeypatch.delenv("ZAKURO_AUTH", raising=False)
+        monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+        client = ZakuroClient(
+            Compute(host="worker.example.test", port=3960, verify=False), config=Config()
+        )
+        with pytest.raises(InsecureTransportError):
+            client._auth_headers()
+
+    @pytest.mark.parametrize(
+        "compute_kwargs",
+        [
+            {"uri": "https://worker.example.test:8443", "verify": False},
+            {"host": "127.0.0.1", "port": 3960, "verify": False},
+            {"host": "localhost", "port": 3960, "verify": False},
+            {"host": "::1", "port": 3960, "verify": False},
+        ],
+    )
+    def test_secure_and_loopback_endpoints_allow_bearer_token(
+        self, monkeypatch, compute_kwargs: dict
+    ) -> None:
+        monkeypatch.setenv("ZAKURO_ALLOW_DIRECT", "1")
+        monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+        client = ZakuroClient(Compute(**compute_kwargs), config=Config(auth_token="zk_ok"))
+        assert client._auth_headers() == {"Authorization": "Bearer zk_ok"}
+
+    def test_mesh_address_allows_bearer_token_over_sidecar_tunnel(self, monkeypatch) -> None:
+        monkeypatch.delenv("ZAKURO_ALLOW_INSECURE_HTTP", raising=False)
+        monkeypatch.setattr("zakuro.mesh._needs_proxy", lambda host: host == "198.51.100.42")
+        client = ZakuroClient(
+            Compute(host="198.51.100.42", port=9000, verify=False),
+            config=Config(auth_token="zk_mesh"),
+        )
+        assert client._auth_headers() == {"Authorization": "Bearer zk_mesh"}
+
+    def test_insecure_http_opt_in_allows_cleartext_token(self, monkeypatch) -> None:
+        monkeypatch.setenv("ZAKURO_ALLOW_INSECURE_HTTP", "1")
+        client = ZakuroClient(
+            Compute(host="worker.example.test", port=3960, verify=False),
+            config=Config(auth_token="zk_dev"),
+        )
+        assert client._auth_headers() == {"Authorization": "Bearer zk_dev"}
 
 
 class TestExecute:

@@ -175,3 +175,52 @@ def test_quic_processor_mtls_handshake(monkeypatch, pki, tmp_path) -> None:
 
     res = asyncio.run(run())
     assert res == {"none": False, "rogue": False, "good": True}
+
+
+def test_pooled_mtls_hits_skip_disk_reads_and_pem_parsing(
+    monkeypatch,
+    pki,  # noqa: F811
+    tmp_path,
+) -> None:
+    from zakuro.client import ZakuroClient
+    from zakuro.compute import Compute
+    from zakuro.processors import _http_pool
+
+    good = _client_dir(pki["good"], tmp_path / "sdk-good-pooled", pki["ca"])
+    monkeypatch.setenv("ZAKURO_CLIENT_CERT_DIR", str(good))
+    _http_pool.close_all()
+
+    load_calls = {"n": 0}
+    build_calls = {"n": 0}
+    orig_load = client_tls.load_client_tls
+    orig_build = client_tls.build_client_ssl_context
+
+    def spy_load():
+        load_calls["n"] += 1
+        return orig_load()
+
+    def spy_build(*args):
+        build_calls["n"] += 1
+        return orig_build(*args)
+
+    monkeypatch.setattr(client_tls, "load_client_tls", spy_load)
+    monkeypatch.setattr(client_tls, "build_client_ssl_context", spy_build)
+    try:
+        c1 = _http_pool._client_for_url("https://127.0.0.1:8443/health", 5.0, use_mtls=True)
+        for _ in range(10):
+            assert (
+                _http_pool._client_for_url("https://127.0.0.1:8443/health", 5.0, use_mtls=True)
+                is c1
+            )
+        assert load_calls["n"] == 1
+        assert build_calls["n"] == 1
+
+        # Separate endpoint via ZakuroClient: 1 build across 5 fresh clients.
+        compute = Compute(host="127.0.0.1", port=8444, verify=False)
+        z0 = ZakuroClient(compute).client
+        for _ in range(5):
+            assert ZakuroClient(compute).client is z0
+        assert load_calls["n"] == 2
+        assert build_calls["n"] == 2
+    finally:
+        _http_pool.close_all()

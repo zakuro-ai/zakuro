@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing
 import struct
-import time
+from collections.abc import Sequence
 from typing import Any
 
 import cloudpickle
@@ -27,7 +27,7 @@ import contextlib
 from fastapi import Depends
 
 from zakuro import __version__
-from zakuro.auth.middleware import require_jwt_scope
+from zakuro.auth.middleware import ANONYMOUS_CLAIMS, require_jwt_scope
 from zakuro.observability import (
     init_logging,
     init_metrics,
@@ -39,6 +39,7 @@ from zakuro.observability import (
 )
 from zakuro.worker.envelope import EnvelopeRejectedError, unwrap_payload
 from zakuro.worker.executor import execute_function
+from zakuro.worker.info import gpu_info, worker_info
 from zakuro.worker.pool import JobPool
 from zakuro.worker.posture import max_payload_bytes, validate_auth_config, validate_wire_config
 
@@ -46,6 +47,7 @@ from zakuro.worker.posture import max_payload_bytes, validate_auth_config, valid
 # dependant tree.
 _REQUIRE_EXEC = require_jwt_scope("exec:fn")
 _REQUIRE_INFO = require_jwt_scope("worker:info")
+_EXEC_CLAIMS = Depends(_REQUIRE_EXEC)
 
 # Structured logging + Sentry + Prometheus + OpenTelemetry, as early as
 # possible. Each is a no-op when its optional dependency (the
@@ -63,7 +65,8 @@ app = FastAPI(
     version=__version__,
 )
 
-# /metrics endpoint; no-op when prometheus_client is not installed.
+# /metrics endpoint (gated on `metrics:read` JWT scope when ZAKURO_AUTH_REQUIRED
+# is set); no-op when prometheus_client is not installed.
 mount_metrics_endpoint(app)
 # FastAPI auto-instrumentation; no-op without the extra. Must follow ``app``.
 instrument_fastapi_app(app)
@@ -71,6 +74,78 @@ instrument_fastapi_app(app)
 # Thread pool for function execution (threads share memory, so instance
 # state in executor._instances is visible to all workers)
 executor: JobPool | None = None
+
+# Reusable readiness-probe clients so periodic /ready and /health scrapes do
+# not construct a fresh httpx.AsyncClient / Minio pool on every request.
+_probe_http_client: Any = None
+_probe_http_loop: asyncio.AbstractEventLoop | None = None
+_probe_http_client_cls: Any = None
+_probe_minio_cache: tuple[tuple[str, str, str, bool, Any], Any] | None = None
+
+
+async def _get_probe_http_client() -> Any:
+    """Return a reusable ``httpx.AsyncClient`` bound to the current event loop."""
+    global _probe_http_client, _probe_http_loop, _probe_http_client_cls
+    import httpx
+
+    loop = asyncio.get_running_loop()
+    client_cls = httpx.AsyncClient
+    if (
+        _probe_http_client is not None
+        and not getattr(_probe_http_client, "is_closed", False)
+        and _probe_http_loop is loop
+        and _probe_http_client_cls is client_cls
+    ):
+        return _probe_http_client
+    old = _probe_http_client
+    old_loop = _probe_http_loop
+    _probe_http_client = client_cls(timeout=2.0)
+    _probe_http_loop = loop
+    _probe_http_client_cls = client_cls
+    if old is not None and not getattr(old, "is_closed", False) and old_loop is loop:
+        with contextlib.suppress(Exception):
+            await old.aclose()
+    return _probe_http_client
+
+
+def _get_probe_minio_client(
+    endpoint: str,
+    access_key: str,
+    secret_key: str,
+    secure: bool,
+) -> Any:
+    """Return a cached ``Minio`` client keyed by its connection tuple."""
+    global _probe_minio_cache
+    from minio import Minio
+
+    key = (endpoint, access_key, secret_key, secure, Minio)
+    cached = _probe_minio_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    client = Minio(
+        endpoint,
+        access_key=access_key,
+        secret_key=secret_key,
+        secure=secure,
+    )
+    _probe_minio_cache = (key, client)
+    return client
+
+
+async def _close_probe_clients() -> None:
+    """Close and clear cached readiness-probe clients on shutdown."""
+    global _probe_http_client, _probe_http_loop, _probe_http_client_cls, _probe_minio_cache
+    client = _probe_http_client
+    loop = _probe_http_loop
+    _probe_http_client = None
+    _probe_http_loop = None
+    _probe_http_client_cls = None
+    _probe_minio_cache = None
+    if client is not None and not getattr(client, "is_closed", False):
+        with contextlib.suppress(Exception):
+            running = asyncio.get_running_loop()
+            if loop is None or loop is running:
+                await client.aclose()
 
 
 @app.on_event("startup")
@@ -86,6 +161,7 @@ async def startup() -> None:
 async def shutdown() -> None:
     """Cleanup on shutdown."""
     global executor
+    await _close_probe_clients()
     if executor:
         executor.shutdown(wait=True)
 
@@ -117,10 +193,8 @@ async def _check_broker_reachable() -> tuple[bool, str | None]:
     if not broker_url:
         return True, None
     try:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(f"{broker_url.rstrip('/')}/health")
+        client = await _get_probe_http_client()
+        resp = await client.get(f"{broker_url.rstrip('/')}/health", timeout=2.0)
         if 200 <= resp.status_code < 300:
             return True, None
         return False, f"broker {broker_url} returned {resp.status_code}"
@@ -143,14 +217,8 @@ async def _check_storage_reachable() -> tuple[bool, str | None]:
     if not endpoint or not access_key or not secret_key:
         return True, None
     try:
-        from minio import Minio
-
-        client = Minio(
-            endpoint,
-            access_key=access_key,
-            secret_key=secret_key,
-            secure=os.environ.get("ZAKURO_S3_SECURE", "true").lower() == "true",
-        )
+        secure = os.environ.get("ZAKURO_S3_SECURE", "true").lower() == "true"
+        client = _get_probe_minio_client(endpoint, access_key, secret_key, secure)
         # list_buckets is a cheap auth + reachability probe.
         await asyncio.wait_for(asyncio.to_thread(client.list_buckets), timeout=2.0)
         return True, None
@@ -194,12 +262,14 @@ async def ready() -> Response:
     else:
         checks["executor"] = "ready"
 
-    broker_ok, broker_reason = await _check_broker_reachable()
+    (broker_ok, broker_reason), (storage_ok, storage_reason) = await asyncio.gather(
+        _check_broker_reachable(),
+        _check_storage_reachable(),
+    )
     checks["broker"] = "ready" if broker_ok else (broker_reason or "fail")
     if not broker_ok:
         failures.append(broker_reason or "broker check failed")
 
-    storage_ok, storage_reason = await _check_storage_reachable()
     checks["storage"] = "ready" if storage_ok else (storage_reason or "fail")
     if not storage_ok:
         failures.append(storage_reason or "storage check failed")
@@ -224,128 +294,10 @@ async def health() -> Response:
     return await ready()
 
 
-# When nvidia-smi was asked and what it said (gpu count, model, VRAM in GiB).
-# GPUs found stand for the process; a probe that found none (no driver yet, no
-# nvidia-smi) is asked again once _GPU_RETRY_SECS have passed.
-_GPU_PROBE: tuple[float, tuple[int, str | None, int | None]] | None = None
-_GPU_RETRY_SECS = 60.0
-
-
-def _probe_gpus() -> tuple[int, str | None, int | None]:
-    import subprocess
-
-    gpus, gpu_model, gpu_vram_gb = 0, None, None
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            lines = [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]
-            gpus = len(lines)
-            if lines:
-                parts = lines[0].split(", ", 1)
-                gpu_model = parts[0].strip()
-                if len(parts) > 1:
-                    with contextlib.suppress(ValueError):
-                        gpu_vram_gb = int(parts[1].strip()) // 1024
-    except Exception:
-        pass
-    return gpus, gpu_model, gpu_vram_gb
-
-
-async def _gpu_info() -> tuple[int, str | None, int | None]:
-    """The broker re-probes /info every few seconds. nvidia-smi is a process
-    that takes tens of milliseconds on a GPU host, and ran on the event loop
-    each time, every job on this worker waiting behind it: it now runs on a
-    thread, and only until it has found the GPUs."""
-    global _GPU_PROBE
-    now = time.monotonic()
-    if _GPU_PROBE is not None:
-        asked_at, found = _GPU_PROBE
-        if found[0] > 0 or now - asked_at < _GPU_RETRY_SECS:
-            return found
-    found = await asyncio.to_thread(_probe_gpus)
-    _GPU_PROBE = (now, found)
-    return found
-
-
 @app.get("/info", dependencies=[Depends(_REQUIRE_INFO)])
 async def info() -> dict[str, Any]:
     """Worker info endpoint for broker discovery."""
-    import os
-    import platform
-    import shutil
-
-    cpus = multiprocessing.cpu_count()
-
-    # Memory info
-    try:
-        import psutil
-
-        vm = psutil.virtual_memory()
-        memory_total = vm.total
-        memory_available = vm.available
-    except ImportError:  # pragma: no cover - psutil ships with the [worker] extra
-        memory_total = 8 * 1024 * 1024 * 1024
-        memory_available = memory_total
-
-    gpus, gpu_model, gpu_vram_gb = await _gpu_info()
-
-    # CPU model
-    cpu_model = platform.processor() or platform.machine() or None
-
-    # Available storage on root filesystem
-    storage_gb_available = None
-    with contextlib.suppress(Exception):
-        storage_gb_available = shutil.disk_usage("/").free // (1024**3)
-
-    # Worker name from environment or hostname
-    worker_name = os.environ.get("ZAKURO_WORKER_NAME", f"worker-{platform.node()}")
-
-    return {
-        "name": worker_name,
-        "worker_type": os.environ.get("ZAKURO_WORKER_TYPE", "zakuro"),
-        "version": __version__,
-        # The interpreter that will actually run the job (zc#327).
-        #
-        # A cloudpickled function carries raw CPython bytecode, and opcode
-        # numbers are renumbered between minor versions -- LOAD_FAST is 124 up
-        # to 3.12 and 85 from 3.13. A worker on a different minor version than
-        # the payload was built for therefore answers EVERY request with
-        # `SystemError: unknown opcode`, while being completely healthy.
-        #
-        # A worker record advertises CPUs, RAM and GPUs but never said this, so
-        # a broker could not tell that a worker was incapable of running a
-        # given payload and routed to it anyway. Measured on a ten-node mesh:
-        # four workers on 3.13.9, the rest on 3.12.3, and 13 of 19 requests
-        # failing with nothing wrong on either side.
-        "python_version": platform.python_version(),
-        "python_implementation": platform.python_implementation(),
-        "resources": {
-            "cpus_total": float(cpus),
-            "cpus_available": float(cpus),
-            "memory_total": memory_total,
-            "memory_available": memory_available,
-            "gpus_total": gpus,
-            "gpus_available": gpus,
-        },
-        "hardware": {
-            "cpu_model": cpu_model,
-            "gpu_model": gpu_model,
-            "gpu_vram_gb": gpu_vram_gb,
-            "storage_gb": storage_gb_available,
-        },
-        "pricing": {
-            "price_per_hour": float(os.environ.get("ZAKURO_PRICE_PER_HOUR", "540")),
-            "min_charge": float(os.environ.get("ZAKURO_MIN_CHARGE", "0.15")),
-        },
-        "tags": os.environ.get("ZAKURO_WORKER_TAGS", "").split(",")
-        if os.environ.get("ZAKURO_WORKER_TAGS")
-        else [],
-    }
+    return worker_info(await gpu_info())
 
 
 async def _read_capped_body(request: Request) -> bytes:
@@ -374,8 +326,8 @@ async def _read_capped_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-@app.post("/execute", dependencies=[Depends(_REQUIRE_EXEC)])
-async def execute(request: Request) -> Response:
+@app.post("/execute")
+async def execute(request: Request, claims: Any = _EXEC_CLAIMS) -> Response:
     """
     Execute a serialized function.
 
@@ -387,40 +339,93 @@ async def execute(request: Request) -> Response:
     Returns cloudpickle-serialized result. Served by :class:`_ExecuteFastPath`
     in front of the app; this route answers when the app runs without it.
     """
-    return await _execute_response(request)
+    jwt_tenant = None if claims is ANONYMOUS_CLAIMS else claims.tenant_id
+    return await _execute_response(request, jwt_tenant=jwt_tenant)
 
 
-async def _execute_response(request: Request) -> Response:
+def _run_single_job(job: bytes | tuple[bytes, str | None]) -> tuple[int, bytes]:
+    """Verify the wire envelope and execute one ``/execute`` job in one pool hop."""
+    if isinstance(job, tuple):
+        raw_payload, jwt_tenant = job
+    else:
+        raw_payload, jwt_tenant = job, None
+    try:
+        payload, env = unwrap_payload(raw_payload)
+    except EnvelopeRejectedError:
+        return (401, b"")
+    tenant_id = (
+        jwt_tenant if jwt_tenant is not None else (env.tenant_id if env is not None else None)
+    )
+    try:
+        if tenant_id is None:
+            return (200, execute_function(payload))
+        return (200, execute_function(payload, tenant_id=tenant_id))
+    except Exception as exc:
+        return (200, cloudpickle.dumps(exc))
+
+
+async def _execute_response(request: Request, *, jwt_tenant: str | None = None) -> Response:
     """The work of ``POST /execute``, once the caller is authorized."""
     if executor is None:
         raise HTTPException(status_code=503, detail="Worker not ready")
 
-    payload = await _read_capped_body(request)
-    try:
-        # ZAKURO_WIRE=v1|v2: verify the HMAC before any unpickling.
-        payload, _envelope = unwrap_payload(payload)
-    except EnvelopeRejectedError:
+    raw_payload = await _read_capped_body(request)
+    job_arg: bytes | tuple[bytes, str | None] = (
+        raw_payload if jwt_tenant is None else (raw_payload, jwt_tenant)
+    )
+    status_code, result_bytes = await executor.run(_run_single_job, job_arg)
+    if status_code == 401:
         return Response(status_code=401)
-
-    try:
-        # Run in thread pool (shared memory for instance state)
-        result_bytes = await executor.run(execute_function, payload)
-
-        return Response(
-            content=result_bytes,
-            media_type="application/octet-stream",
-        )
-    except Exception as e:
-        # Serialize exception
-        return Response(
-            content=cloudpickle.dumps(e),
-            media_type="application/octet-stream",
-            status_code=200,  # 200 because error is in payload
-        )
+    return Response(
+        content=result_bytes,
+        media_type="application/octet-stream",
+        status_code=status_code,
+    )
 
 
 _ZKB1_MAGIC = b"ZKB1"
 _ZKB1_MAX_TASKS = 10_000
+_ZKB1_REQ_HDR = struct.Struct("<II")
+_ZKB1_U32 = struct.Struct("<I")
+_ZKB1_RES_HDR = struct.Struct("<IBI")
+
+
+def _encode_zkb1_response(completed: Sequence[tuple[int, int, bytes]]) -> bytes:
+    """Encode ``[(job_id, status, data), ...]`` in a single contiguous buffer."""
+    total = 0
+    for _job_id, _status, data in completed:
+        total += 9 + len(data)
+    buf = bytearray(total)
+    off = 0
+    for job_id, status, data in completed:
+        dlen = len(data)
+        _ZKB1_RES_HDR.pack_into(buf, off, job_id, status, dlen)
+        off += 9
+        if dlen:
+            buf[off : off + dlen] = data
+            off += dlen
+    return bytes(buf)
+
+
+def _run_batch_job(job: bytes | tuple[bytes, str | None]) -> tuple[int, bytes]:
+    """Verify the wire envelope and execute one batch job on a worker thread."""
+    if isinstance(job, tuple):
+        raw_payload, jwt_tenant = job
+    else:
+        raw_payload, jwt_tenant = job, None
+    try:
+        payload, env = unwrap_payload(raw_payload)
+    except EnvelopeRejectedError:
+        return (1, b"unauthorized: invalid or unsigned envelope")
+    tenant_id = (
+        jwt_tenant if jwt_tenant is not None else (env.tenant_id if env is not None else None)
+    )
+    try:
+        if tenant_id is None:
+            return (0, execute_function(payload))
+        return (0, execute_function(payload, tenant_id=tenant_id))
+    except Exception as exc:
+        return (0, cloudpickle.dumps(exc))
 
 
 def _decode_zkb1_batch(body: bytes) -> list[tuple[int, bytes]]:
@@ -431,7 +436,7 @@ def _decode_zkb1_batch(body: bytes) -> list[tuple[int, bytes]]:
     """
     if len(body) < 8 or body[:4] != _ZKB1_MAGIC:
         raise HTTPException(status_code=400, detail="Invalid ZKB1 batch header")
-    (count,) = struct.unpack_from("<I", body, 4)
+    (count,) = _ZKB1_U32.unpack_from(body, 4)
     if count > _ZKB1_MAX_TASKS:
         raise HTTPException(
             status_code=400,
@@ -443,11 +448,11 @@ def _decode_zkb1_batch(body: bytes) -> list[tuple[int, bytes]]:
     for _ in range(count):
         if off + 8 > total:
             raise HTTPException(status_code=400, detail="Truncated ZKB1 job header")
-        job_id, req_len = struct.unpack_from("<II", body, off)
+        job_id, req_len = _ZKB1_REQ_HDR.unpack_from(body, off)
         off += 8 + req_len
         if off + 4 > total:
             raise HTTPException(status_code=400, detail="Truncated ZKB1 payload length")
-        (payload_len,) = struct.unpack_from("<I", body, off)
+        (payload_len,) = _ZKB1_U32.unpack_from(body, off)
         off += 4
         if off + payload_len > total:
             raise HTTPException(status_code=400, detail="Truncated ZKB1 job payload")
@@ -456,17 +461,18 @@ def _decode_zkb1_batch(body: bytes) -> list[tuple[int, bytes]]:
     return jobs
 
 
-@app.post("/execute/batch", dependencies=[Depends(_REQUIRE_EXEC)])
-async def execute_batch(request: Request) -> Response:
+@app.post("/execute/batch")
+async def execute_batch(request: Request, claims: Any = _EXEC_CLAIMS) -> Response:
     """Execute a ``ZKB1`` binary batch of serialized functions.
 
     Wire-compatible with ``zc``'s ``POST /execute/batch`` and ``zakuro.Task``
     so direct workers can run batched tasks in a single HTTP round trip.
     """
-    return await _execute_batch_response(request)
+    jwt_tenant = None if claims is ANONYMOUS_CLAIMS else claims.tenant_id
+    return await _execute_batch_response(request, jwt_tenant=jwt_tenant)
 
 
-async def _execute_batch_response(request: Request) -> Response:
+async def _execute_batch_response(request: Request, *, jwt_tenant: str | None = None) -> Response:
     """The work of ``POST /execute/batch``, once the caller is authorized."""
     if executor is None:
         raise HTTPException(status_code=503, detail="Worker not ready")
@@ -479,22 +485,14 @@ async def _execute_batch_response(request: Request) -> Response:
     pool = executor
 
     async def _run_one(job_id: int, raw_payload: bytes) -> tuple[int, int, bytes]:
-        try:
-            payload, _envelope = unwrap_payload(raw_payload)
-        except EnvelopeRejectedError:
-            return (job_id, 1, b"unauthorized: invalid or unsigned envelope")
-        try:
-            result_bytes = await pool.run(execute_function, payload)
-            return (job_id, 0, result_bytes)
-        except Exception as exc:
-            return (job_id, 0, cloudpickle.dumps(exc))
+        job_arg: bytes | tuple[bytes, str | None] = (
+            raw_payload if jwt_tenant is None else (raw_payload, jwt_tenant)
+        )
+        status, data = await pool.run(_run_batch_job, job_arg)
+        return (job_id, status, data)
 
     completed = await asyncio.gather(*(_run_one(jid, raw) for jid, raw in jobs))
-    out = bytearray()
-    for job_id, status, data in completed:
-        out += struct.pack("<IBI", job_id, status, len(data))
-        out += data
-    return Response(content=bytes(out), media_type="application/octet-stream")
+    return Response(content=_encode_zkb1_response(completed), media_type="application/octet-stream")
 
 
 class _ExecuteFastPath:
@@ -522,11 +520,12 @@ class _ExecuteFastPath:
             return
         request = Request(scope, receive)
         try:
-            await _REQUIRE_EXEC(request)
+            claims = await _REQUIRE_EXEC(request)
+            jwt_tenant = None if claims is ANONYMOUS_CLAIMS else claims.tenant_id
             if path == "/execute":
-                response = await _execute_response(request)
+                response = await _execute_response(request, jwt_tenant=jwt_tenant)
             else:
-                response = await _execute_batch_response(request)
+                response = await _execute_batch_response(request, jwt_tenant=jwt_tenant)
         except HTTPException as exc:
             # What FastAPI's default handler answers for it.
             response = JSONResponse(

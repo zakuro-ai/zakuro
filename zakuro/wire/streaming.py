@@ -41,6 +41,7 @@ to know about.
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from zakuro.wire import ChunkFrame, WireError
@@ -48,6 +49,8 @@ from zakuro.wire import ChunkFrame, WireError
 # Defaults follow the headline numbers in the RFC 0001 amendment.
 DEFAULT_MAX_STREAM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_STREAM_TIMEOUT_SECONDS = 60.0
+DEFAULT_MAX_ACTIVE_STREAMS = 1024
+DEFAULT_MAX_CLOSED_STREAMS = 4096
 
 
 class StreamingError(WireError):
@@ -59,7 +62,7 @@ class ChunkOrderError(StreamingError):
 
 
 class ChunkBufferOverflowError(StreamingError):
-    """Stream exceeded the per-stream byte cap."""
+    """Stream or aggregate buffer exceeded its configured cap."""
 
 
 class StreamTimeoutError(StreamingError):
@@ -67,7 +70,11 @@ class StreamTimeoutError(StreamingError):
 
 
 class DuplicateLastChunkError(StreamingError):
-    """Two chunks of the same stream arrived with ``last=True``."""
+    """Two chunks of the same stream arrived with ``last=True`` (or after termination)."""
+
+
+class ChunkTenantMismatchError(StreamingError):
+    """A chunk arrived for an active stream owned by a different tenant."""
 
 
 # Aliases (without the N818 Error suffix) kept so external callers can
@@ -86,6 +93,7 @@ class _StreamBuffer:
     last_activity: float = field(default_factory=time.monotonic)
     bytes_accumulated: int = 0
     closed: bool = False
+    tenant_id: str | None = None
 
 
 class ChunkReassembler:
@@ -100,6 +108,16 @@ class ChunkReassembler:
         Per-stream idle timeout in seconds. Streams whose
         ``last_activity`` is older than ``now - stream_timeout`` are
         reaped on the next :meth:`gc` call.
+    max_active_streams
+        Maximum number of concurrent in-progress streams allowed before
+        new streams are rejected with :class:`ChunkBufferOverflow`.
+    max_total_bytes
+        Aggregate buffered byte cap across all active streams. Defaults
+        to ``max_stream_bytes``.
+    max_closed_streams
+        Upper bound on the TTL tombstone table tracking recently completed
+        ``stream_id`` values so duplicate/replayed final chunks raise
+        :class:`DuplicateLastChunk`.
     """
 
     def __init__(
@@ -107,20 +125,60 @@ class ChunkReassembler:
         *,
         max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES,
         stream_timeout: float = DEFAULT_STREAM_TIMEOUT_SECONDS,
+        max_active_streams: int = DEFAULT_MAX_ACTIVE_STREAMS,
+        max_total_bytes: int | None = None,
+        max_closed_streams: int = DEFAULT_MAX_CLOSED_STREAMS,
     ) -> None:
         if max_stream_bytes <= 0:
             raise ValueError("max_stream_bytes must be positive")
         if stream_timeout <= 0:
             raise ValueError("stream_timeout must be positive")
+        if max_active_streams <= 0:
+            raise ValueError("max_active_streams must be positive")
+        effective_total = max_stream_bytes if max_total_bytes is None else max_total_bytes
+        if effective_total <= 0:
+            raise ValueError("max_total_bytes must be positive")
+        if max_closed_streams <= 0:
+            raise ValueError("max_closed_streams must be positive")
         self._max_stream_bytes = max_stream_bytes
         self._stream_timeout = stream_timeout
-        self._streams: dict[int, _StreamBuffer] = {}
+        self._max_active_streams = max_active_streams
+        self._max_total_bytes = effective_total
+        self._max_closed_streams = max_closed_streams
+        # Maintained in ascending last_activity (LRU) order so gc() pops
+        # expired entries from the front in O(1) amortized time.
+        self._streams: OrderedDict[int, _StreamBuffer] = OrderedDict()
+        # Bounded TTL tombstones for recently completed stream_ids (LRU order).
+        self._closed_streams: OrderedDict[int, float] = OrderedDict()
+        self._total_bytes: int = 0
 
     @property
     def active_streams(self) -> int:
         return len(self._streams)
 
-    def feed(self, chunk: ChunkFrame) -> bytes | None:
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    def _evict_stream(self, stream_id: int) -> None:
+        removed = self._streams.pop(stream_id, None)
+        if removed is not None:
+            self._total_bytes -= removed.bytes_accumulated
+
+    def _record_closed(self, stream_id: int, now: float) -> None:
+        self._closed_streams[stream_id] = now
+        self._closed_streams.move_to_end(stream_id)
+        while len(self._closed_streams) > self._max_closed_streams:
+            self._closed_streams.popitem(last=False)
+
+    def _gc_closed(self, cutoff: float) -> None:
+        while self._closed_streams:
+            if next(iter(self._closed_streams.values())) < cutoff:
+                self._closed_streams.popitem(last=False)
+            else:
+                break
+
+    def feed(self, chunk: ChunkFrame, *, tenant_id: str | None = None) -> bytes | None:
         """Append *chunk* to its stream. Return reassembled bytes on the last chunk.
 
         Returns ``None`` while more chunks are expected. When the chunk
@@ -128,67 +186,129 @@ class ChunkReassembler:
         concatenated payload bytes (caller decodes via
         :func:`decode_envelope_v2`) and drops the stream's buffer.
 
+        When *tenant_id* is supplied, stream ownership is bound to the
+        creating tenant for the lifetime of the active buffer (and automatically
+        reclaimed on completion, eviction, ``drop_stream``, or ``gc``). A chunk
+        from another tenant for an active stream raises
+        :class:`ChunkTenantMismatchError` without disturbing the owner's buffer.
+
         Raises :class:`ChunkOrderError` on out-of-order arrival,
-        :class:`ChunkBufferOverflow` on per-stream byte-cap violation,
-        :class:`DuplicateLastChunk` if a stream sees ``last=True`` more
-        than once.
+        :class:`ChunkBufferOverflow` on per-stream, aggregate-byte, or
+        active-stream cap violation, :class:`DuplicateLastChunk` if a
+        completed stream receives another chunk before its tombstone
+        expires, and :class:`ChunkTenantMismatchError` on cross-tenant
+        interference.
         """
+        now = time.monotonic()
         # Reap any stale streams *before* checking this chunk's stream
         # state — protects against a stream_id reuse where the prior
         # stream timed out without ever sending last=True.
-        self.gc()
+        self.gc(now=now)
 
-        stream = self._streams.get(chunk.stream_id)
+        sid = chunk.stream_id
+        if sid in self._closed_streams:
+            raise DuplicateLastChunk(f"stream {sid} already terminated; got seq={chunk.seq}")
+
+        chunk_len = len(chunk.bytes_)
+        stream = self._streams.get(sid)
         if stream is None:
-            stream = _StreamBuffer(stream_id=chunk.stream_id)
-            self._streams[chunk.stream_id] = stream
+            if chunk.seq != 0:
+                raise ChunkOrderError(f"stream {sid} expected seq=0, got seq={chunk.seq}")
+            if len(self._streams) >= self._max_active_streams:
+                raise ChunkBufferOverflow(
+                    f"active stream limit ({self._max_active_streams}) exceeded"
+                )
+            if chunk_len > self._max_stream_bytes:
+                raise ChunkBufferOverflow(f"stream {sid} exceeded {self._max_stream_bytes} bytes")
+            if self._total_bytes + chunk_len > self._max_total_bytes:
+                raise ChunkBufferOverflow(
+                    f"total buffered bytes exceeded {self._max_total_bytes} bytes"
+                )
+            if chunk.last:
+                self._record_closed(sid, now)
+                return chunk.bytes_
+            stream = _StreamBuffer(
+                stream_id=sid,
+                chunks=[chunk.bytes_],
+                expected_seq=1,
+                last_activity=now,
+                bytes_accumulated=chunk_len,
+                tenant_id=tenant_id,
+            )
+            self._streams[sid] = stream
+            self._total_bytes += chunk_len
+            return None
 
         if stream.closed:
-            raise DuplicateLastChunk(
-                f"stream {chunk.stream_id} already terminated; got seq={chunk.seq}"
-            )
+            raise DuplicateLastChunk(f"stream {sid} already terminated; got seq={chunk.seq}")
+
+        if stream.tenant_id != tenant_id:
+            raise ChunkTenantMismatchError(f"stream {sid} belongs to a different tenant")
 
         if chunk.seq != stream.expected_seq:
             # Drop the bad stream so an attacker can't keep a half-built
             # buffer alive by retrying with wrong seqs.
-            del self._streams[chunk.stream_id]
+            self._evict_stream(sid)
             raise ChunkOrderError(
-                f"stream {chunk.stream_id} expected seq={stream.expected_seq}, got seq={chunk.seq}"
+                f"stream {sid} expected seq={stream.expected_seq}, got seq={chunk.seq}"
             )
 
-        new_total = stream.bytes_accumulated + len(chunk.bytes_)
+        new_total = stream.bytes_accumulated + chunk_len
         if new_total > self._max_stream_bytes:
-            del self._streams[chunk.stream_id]
+            self._evict_stream(sid)
+            raise ChunkBufferOverflow(f"stream {sid} exceeded {self._max_stream_bytes} bytes")
+
+        new_global = self._total_bytes + chunk_len
+        if new_global > self._max_total_bytes:
+            self._evict_stream(sid)
             raise ChunkBufferOverflow(
-                f"stream {chunk.stream_id} exceeded {self._max_stream_bytes} bytes"
+                f"total buffered bytes exceeded {self._max_total_bytes} bytes"
             )
 
         stream.chunks.append(chunk.bytes_)
         stream.bytes_accumulated = new_total
+        self._total_bytes = new_global
         stream.expected_seq += 1
-        stream.last_activity = time.monotonic()
+        stream.last_activity = now
 
         if chunk.last:
             stream.closed = True
             assembled = b"".join(stream.chunks)
-            del self._streams[chunk.stream_id]
+            self._evict_stream(sid)
+            self._record_closed(sid, now)
             return assembled
 
+        self._streams.move_to_end(sid)
         return None
 
     def gc(self, *, now: float | None = None) -> int:
         """Reap streams idle past ``stream_timeout``. Returns count reaped."""
-        cutoff = (now if now is not None else time.monotonic()) - self._stream_timeout
-        stale = [sid for sid, s in self._streams.items() if s.last_activity < cutoff]
-        for sid in stale:
-            del self._streams[sid]
-        return len(stale)
+        now_ts = now if now is not None else time.monotonic()
+        cutoff = now_ts - self._stream_timeout
+        reaped = 0
+        while self._streams:
+            stream = next(iter(self._streams.values()))
+            if stream.last_activity < cutoff:
+                self._streams.popitem(last=False)
+                self._total_bytes -= stream.bytes_accumulated
+                reaped += 1
+            else:
+                break
+        if self._closed_streams:
+            self._gc_closed(cutoff)
+        return reaped
 
     def drop_stream(self, stream_id: int) -> bool:
         """Forget *stream_id* unconditionally. Returns True if a stream was present."""
-        return self._streams.pop(stream_id, None) is not None
+        removed = self._streams.pop(stream_id, None)
+        if removed is None:
+            return False
+        self._total_bytes -= removed.bytes_accumulated
+        return True
 
     def reset(self) -> None:
-        """Drop every in-progress stream. Test-only — production reassemblers
-        keep state across requests."""
+        """Drop every in-progress stream and tombstone. Test-only — production
+        reassemblers keep state across requests."""
         self._streams.clear()
+        self._closed_streams.clear()
+        self._total_bytes = 0

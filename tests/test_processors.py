@@ -342,16 +342,75 @@ class TestHttpProcessorTransport:
         processor._connected = True
         return processor
 
-    def test_connect_rewrites_compute_host_and_port_from_uri(self) -> None:
-        """The URI is authoritative: connect() pushes its host/port onto Compute."""
+    def test_connect_uses_uri_host_and_port_without_mutating_compute(self) -> None:
+        """The URI is authoritative for the client without mutating the shared Compute."""
         compute = Compute(host="stale", port=1234, verify=False)
         processor = HttpProcessor(ProcessorConfig.from_uri("zakuro://worker:3960"), compute)
         processor.connect()
         try:
-            assert compute.host == "worker"
-            assert compute.port == 3960
+            assert compute.host == "stale"
+            assert compute.port == 1234
+            assert processor._client is not None
+            assert processor._client._compute is not compute
+            assert processor._client._compute.host == "worker"
+            assert processor._client._compute.port == 3960
+            assert processor._client._compute.endpoint == "http://worker:3960"
         finally:
             processor.disconnect()
+
+    def test_gpu_capability_check_is_ttl_cached_per_host_port(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeated GPU connects reuse verified gpus_total until TTL expires."""
+        from zakuro.processors import _gpu_guard
+
+        _gpu_guard.clear_gpu_info_cache()
+        now = [1000.0]
+        monkeypatch.setattr(_gpu_guard.time, "monotonic", lambda: now[0])
+
+        info_calls = {"n": 0}
+        reported_gpus = {"n": 2}
+
+        def fake_info(self: HttpProcessor) -> dict:
+            info_calls["n"] += 1
+            return {"resources": {"gpus_total": reported_gpus["n"]}}
+
+        monkeypatch.setattr(HttpProcessor, "info", fake_info)
+        cfg = ProcessorConfig.from_uri("zakuro://127.0.0.1:43960")
+        compute = Compute(uri="zakuro://127.0.0.1:43960", gpus=1, verify=False)
+        try:
+            # 10 consecutive connects -> only 1 GET /info within TTL.
+            for _ in range(10):
+                proc = HttpProcessor(cfg, compute)
+                proc.connect()
+                proc.disconnect()
+            assert info_calls["n"] == 1
+
+            # Requesting more GPUs than cached triggers a re-probe and raises if insufficient.
+            big_compute = Compute(uri="zakuro://127.0.0.1:43960", gpus=4, verify=False)
+            with pytest.raises(RuntimeError, match="asks for 4 GPU"):
+                HttpProcessor(cfg, big_compute).connect()
+            assert info_calls["n"] == 2
+
+            # Past TTL -> re-probes on next connect.
+            now[0] += _gpu_guard._GPU_INFO_CACHE_TTL_SECONDS + 1.0
+            proc = HttpProcessor(cfg, compute)
+            proc.connect()
+            proc.disconnect()
+            assert info_calls["n"] == 3
+
+            # Zero GPUs are never negatively cached: recovery succeeds immediately.
+            _gpu_guard.clear_gpu_info_cache()
+            reported_gpus["n"] = 0
+            with pytest.raises(RuntimeError, match="reports 0"):
+                HttpProcessor(cfg, compute).connect()
+            reported_gpus["n"] = 1
+            proc = HttpProcessor(cfg, compute)
+            proc.connect()
+            proc.disconnect()
+            assert info_calls["n"] == 5
+        finally:
+            _gpu_guard.clear_gpu_info_cache()
 
     def test_connect_is_idempotent(self) -> None:
         """A second connect() must not discard the live client."""
@@ -491,3 +550,121 @@ class TestRegistrySelection:
         assert registry._processors is None
         assert "zc" in registry.available()
         assert registry._processors is not None
+
+    def test_get_best_brackets_ipv6_host(self) -> None:
+        """get_best formats IPv6 hosts safely using format_url."""
+        registry = ProcessorRegistry()
+        registry.refresh()
+        proc = registry.get_best(Compute(host="::1", verify=False))
+        assert proc.config.host == "::1"
+        assert proc.config.port == 9000
+
+
+class TestDaskProcessorHardeningAndPerf:
+    """Z13: IPv6 connect, GPU resources on map(), empty-batch short-circuit, and scatter broadcast."""
+
+    def test_connect_formats_ipv6_tcp_address(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+        import types
+
+        from zakuro.processors.dask_processor import DaskProcessor
+
+        connected_addrs: list[str] = []
+
+        class _FakeClient:
+            def __init__(self, address: str) -> None:
+                connected_addrs.append(address)
+
+            def close(self) -> None:
+                pass
+
+        fake_dist = types.ModuleType("distributed")
+        fake_dist.Client = _FakeClient  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "distributed", fake_dist)
+
+        proc = DaskProcessor(
+            ProcessorConfig.from_uri("dask://[::1]:8786"),
+            Compute(uri="dask://[::1]:8786", verify=False),
+        )
+        proc.connect()
+        try:
+            assert connected_addrs == ["tcp://[::1]:8786"]
+        finally:
+            proc.disconnect()
+
+    def test_submit_batch_scatters_once_and_short_circuits_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import cloudpickle
+
+        from zakuro.processors.dask_processor import DaskProcessor
+
+        class _FakeFuture:
+            def __init__(self, val: object) -> None:
+                self._val = val
+
+            def result(self) -> object:
+                return self._val
+
+        class _FakeDaskClient:
+            def __init__(self) -> None:
+                self.scatters: list[tuple[object, bool]] = []
+                self.submits: list[tuple[object, tuple[object, ...], dict[str, object]]] = []
+                self.maps: list[tuple[object, list[object], dict[str, object]]] = []
+
+            def scatter(self, data: object, broadcast: bool = False) -> _FakeFuture:
+                self.scatters.append((data, broadcast))
+                return _FakeFuture(data)
+
+            def submit(self, fn: object, *args: object, **kwargs: object) -> _FakeFuture:
+                self.submits.append((fn, args, kwargs))
+                resolved = [a._val if isinstance(a, _FakeFuture) else a for a in args]
+                return _FakeFuture(fn(*resolved))  # type: ignore[operator]
+
+            def map(
+                self, fn: object, iterables: list[object], **kwargs: object
+            ) -> list[_FakeFuture]:
+                self.maps.append((fn, list(iterables), kwargs))
+                return [_FakeFuture(fn(item)) for item in iterables]  # type: ignore[operator]
+
+            def gather(self, futures: list[_FakeFuture]) -> list[object]:
+                return [f.result() for f in futures]
+
+        client = _FakeDaskClient()
+        proc = DaskProcessor(
+            ProcessorConfig.from_uri("dask://127.0.0.1:8786"),
+            Compute(uri="dask://127.0.0.1:8786", gpus=2, verify=False),
+        )
+        proc._client = client  # type: ignore[assignment]
+        proc._connected = True
+
+        # Empty batch & map short-circuit before touching Dask client.
+        assert proc.submit_batch(b"", []) == []
+        assert proc.map(b"", []) == []
+        assert client.scatters == [] and client.submits == [] and client.maps == []
+        with pytest.raises(ValueError, match="same length"):
+            proc.submit_batch(b"", [], [{}])
+
+        orig_loads = cloudpickle.loads
+        unpickles = {"n": 0}
+
+        def counted_loads(b: bytes) -> object:
+            unpickles["n"] += 1
+            return orig_loads(b)
+
+        monkeypatch.setattr(cloudpickle, "loads", counted_loads)
+        fn_bytes = cloudpickle.dumps(lambda x, y=1: x * 10 + y)
+
+        out = proc.submit_batch(fn_bytes, [(i,) for i in range(50)], [{"y": 3} for _ in range(50)])
+        assert out == [i * 10 + 3 for i in range(50)]
+        assert len(client.scatters) == 1
+        assert client.scatters[0][1] is True  # broadcast=True
+        assert unpickles["n"] == 1  # unpickled once, NOT 50 times
+        assert len(client.submits) == 50
+        assert all(kw["resources"] == {"GPU": 2} for _, _, kw in client.submits)
+
+        # map() forwards GPU resources too.
+        map_out = proc.map(cloudpickle.dumps(lambda x: x + 1), [1, 2, 3])
+        assert map_out == [2, 3, 4]
+        assert len(client.maps) == 1
+        assert client.maps[0][2]["resources"] == {"GPU": 2}

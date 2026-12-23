@@ -49,9 +49,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import cloudpickle
 
+from zakuro._net import bracket_host, format_host_port, split_host_port
 from zakuro.mesh import local_broker
 from zakuro.receipts import (
     RECEIPT_HEADER,
@@ -93,10 +95,23 @@ def allocate(n_jobs: int, n_nodes: int, weights: list[float] | None = None) -> l
 def deal(n_jobs: int, shares: list[int]) -> list[list[int]]:
     if _placement_mod is not None:
         return [[int(i) for i in bucket] for bucket in _placement_mod.deal(n_jobs, shares)]
-    count = len(shares)
-    out: list[list[int]] = [[] for _ in range(count)]
-    for i in range(min(n_jobs, sum(shares))):
-        out[i % count].append(i)
+    if not shares or n_jobs <= 0:
+        return [[] for _ in shares]
+    remaining = [max(0, int(s)) for s in shares]
+    out: list[list[int]] = [[] for _ in shares]
+    active = [i for i, rem in enumerate(remaining) if rem > 0]
+    job = 0
+    while job < n_jobs and active:
+        next_active: list[int] = []
+        for i in active:
+            if job >= n_jobs:
+                break
+            out[i].append(job)
+            job += 1
+            remaining[i] -= 1
+            if remaining[i] > 0:
+                next_active.append(i)
+        active = next_active
     return out
 
 
@@ -107,6 +122,11 @@ __all__ = ["Task", "Job", "JobResult", "Plan", "PlanStep", "Reconciliation"]
 _MAGIC = b"ZKB1"
 _MAX_FIELD_BYTES = 64 * 1024 * 1024
 _MAX_TASKS = 10_000
+_REQ_HEAD_STRUCT = struct.Struct("<4sI")
+_REQ_JOB_HDR = struct.Struct("<II")
+_REQ_EMPTY_HDR = struct.Struct("<III")
+_U32_STRUCT = struct.Struct("<I")
+_RES_HDR_STRUCT = struct.Struct("<IBI")
 
 
 @dataclass
@@ -196,33 +216,58 @@ def _encode_request(entries: Sequence[tuple[int, bytes, bytes]]) -> bytes:
             f"{len(entries)} jobs in one frame; zc accepts at most {_MAX_TASKS}. "
             "Split the Task, or let run() chunk it."
         )
-    out = bytearray(_MAGIC)
-    out += struct.pack("<I", len(entries))
+    total = 8
     for job_id, requirements, payload in entries:
-        for name, blob in (("requirements", requirements), ("payload", payload)):
-            if len(blob) > _MAX_FIELD_BYTES:
-                raise ValueError(
-                    f"job {job_id}'s {name} is {len(blob)} bytes; zc caps a field at "
-                    f"{_MAX_FIELD_BYTES}. A payload that large usually means a closure "
-                    "captured something it did not need."
-                )
-        out += struct.pack("<I", job_id)
-        out += struct.pack("<I", len(requirements)) + requirements
-        out += struct.pack("<I", len(payload)) + payload
-    return bytes(out)
+        rlen = len(requirements)
+        plen = len(payload)
+        if rlen > _MAX_FIELD_BYTES:
+            raise ValueError(
+                f"job {job_id}'s requirements is {rlen} bytes; zc caps a field at "
+                f"{_MAX_FIELD_BYTES}. A payload that large usually means a closure "
+                "captured something it did not need."
+            )
+        if plen > _MAX_FIELD_BYTES:
+            raise ValueError(
+                f"job {job_id}'s payload is {plen} bytes; zc caps a field at "
+                f"{_MAX_FIELD_BYTES}. A payload that large usually means a closure "
+                "captured something it did not need."
+            )
+        total += 12 + rlen + plen
+
+    buf = bytearray(total)
+    _REQ_HEAD_STRUCT.pack_into(buf, 0, _MAGIC, len(entries))
+    off = 8
+    pack_empty = _REQ_EMPTY_HDR.pack_into
+    pack_job = _REQ_JOB_HDR.pack_into
+    pack_u32 = _U32_STRUCT.pack_into
+    for job_id, requirements, payload in entries:
+        rlen = len(requirements)
+        plen = len(payload)
+        if not rlen:
+            pack_empty(buf, off, job_id, 0, plen)
+            off += 12
+        else:
+            pack_job(buf, off, job_id, rlen)
+            off += 8
+            buf[off : off + rlen] = requirements
+            off += rlen
+            pack_u32(buf, off, plen)
+            off += 4
+        if plen:
+            buf[off : off + plen] = payload
+            off += plen
+    return bytes(buf)
 
 
 def _decode_request_ids(body: bytes) -> list[int]:
     """The job ids in a `ZKB1` request (tests and diagnostics)."""
     out, off = [], 4  # b"ZKB1"
-    (count,) = struct.unpack_from("<I", body, off)
+    (count,) = _U32_STRUCT.unpack_from(body, off)
     off += 4
     for _ in range(count):
-        (job_id,) = struct.unpack_from("<I", body, off)
-        off += 4
-        (rlen,) = struct.unpack_from("<I", body, off)
-        off += 4 + rlen
-        (plen,) = struct.unpack_from("<I", body, off)
+        job_id, rlen = _REQ_JOB_HDR.unpack_from(body, off)
+        off += 8 + rlen
+        (plen,) = _U32_STRUCT.unpack_from(body, off)
         off += 4 + plen
         out.append(job_id)
     return out
@@ -234,21 +279,53 @@ def _decode_results(body: bytes) -> list[tuple[int, bool, bytes]]:
     A short trailing frame is not an error -- zc streams results as they finish,
     so a partial tail simply means more is coming.
     """
-    header = 4 + 1 + 4
+    header = 9
     out: list[tuple[int, bool, bytes]] = []
     at = 0
-    while len(body) - at >= header:
-        job_id = struct.unpack_from("<I", body, at)[0]
-        status = body[at + 4]
+    total = len(body)
+    is_bytes = isinstance(body, bytes)
+    while total - at >= header:
+        job_id, status, length = _RES_HDR_STRUCT.unpack_from(body, at)
         if status not in (0, 1):
             raise ValueError(f"result frame for job {job_id} has status {status}")
-        length = struct.unpack_from("<I", body, at + 5)[0]
-        if len(body) - (at + header) < length:
+        payload_start = at + header
+        if total - payload_start < length:
             break  # partial tail
-        payload = body[at + header : at + header + length]
-        out.append((job_id, status == 0, bytes(payload)))
-        at += header + length
+        chunk = body[payload_start : payload_start + length]
+        out.append((job_id, status == 0, chunk if is_bytes else bytes(chunk)))
+        at = payload_start + length
     return out
+
+
+def _endpoint_url(endpoint: str, path: str) -> str:
+    cleaned = endpoint.rstrip("/")
+    if cleaned.startswith(("http://", "https://")):
+        return f"{cleaned}{path}"
+    if cleaned.count(":") > 1 and not cleaned.startswith("["):
+        cleaned = bracket_host(cleaned)
+    return f"http://{cleaned}{path}"
+
+
+def _endpoint_host(endpoint: str) -> str:
+    host, _ = split_host_port(endpoint)
+    return host
+
+
+def _nodes_signature(nodes: Sequence[Any] | None) -> tuple[Any, ...] | None:
+    if nodes is None:
+        return None
+    return tuple(
+        (
+            type(n).__qualname__,
+            getattr(n, "node_id", None),
+            getattr(n, "endpoint", None),
+            getattr(n, "uri", None),
+            getattr(n, "host", None),
+            getattr(n, "port", None),
+            getattr(n, "transport", None),
+        )
+        for n in nodes
+    )
 
 
 def _coerce_target(target: Any) -> tuple[str, str, str] | tuple[None, str, str]:
@@ -259,10 +336,12 @@ def _coerce_target(target: Any) -> tuple[str, str, str] | tuple[None, str, str]:
     """
     # Direct Worker handle (e.g. from ``zk.Worker.spawn()``)
     if hasattr(target, "transport") and hasattr(target, "host") and hasattr(target, "port"):
-        name = str(getattr(target, "name", f"{target.host}:{target.port}"))
+        base_ep = format_host_port(target.host, target.port)
+        name = str(getattr(target, "name", base_ep))
         if target.transport != "http":
             return (None, name, f"ZKB1 batch requires http transport (got {target.transport!r})")
-        return (f"worker:{name}", name, f"{target.host}:{target.port}")
+        endpoint = f"https://{base_ep}" if getattr(target, "scheme", "") == "https" else base_ep
+        return (f"worker:{name}", name, endpoint)
 
     # Direct Compute handle (e.g. ``zk.Compute(uri="zakuro://host:3960")``)
     if hasattr(target, "endpoint") and hasattr(target, "cpus") and not hasattr(target, "node_id"):
@@ -272,8 +351,12 @@ def _coerce_target(target: Any) -> tuple[str, str, str] | tuple[None, str, str]:
         if uri.startswith("quic://"):
             return (None, uri, "ZKB1 batch requires http/zakuro/zc transport")
         if host and port:
-            endpoint = f"{host}:{port}"
-            return (f"compute:{endpoint}", endpoint, endpoint)
+            base_ep = format_host_port(host, port)
+            scheme = getattr(target, "scheme", "")
+            endpoint = (
+                f"https://{base_ep}" if scheme == "https" or uri.startswith("https://") else base_ep
+            )
+            return (f"compute:{base_ep}", base_ep, endpoint)
         return (None, uri, "no host:port configured on Compute target")
 
     # Mesh NodeInfo (default)
@@ -349,6 +432,8 @@ class Task:
         #: costs nothing. See :mod:`zakuro.reconcile`.
         self.reconciliation = Reconciliation()
         self._plan: Plan | None = None
+        self._plan_placement: str | None = None
+        self._plan_nodes_sig: tuple[Any, ...] | None = None
         #: Guards `cost`, charges, and receipts while nodes answer in parallel.
         self._lock = threading.Lock()
         #: Effective receipt-request flag for the active `run()` call.
@@ -362,12 +447,18 @@ class Task:
     def add(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
         """Queue one job. Returns self, so calls chain."""
         self.jobs.append(Job(func=func, args=args, kwargs=kwargs))
+        self._plan = None
+        self._plan_placement = None
+        self._plan_nodes_sig = None
         return self
 
     def extend(self, func: Callable[..., Any], arg_sets: Iterable[tuple]) -> Task:
         """Queue the same function over many argument tuples."""
         for a in arg_sets:
             self.jobs.append(Job(func=func, args=tuple(a)))
+        self._plan = None
+        self._plan_placement = None
+        self._plan_nodes_sig = None
         return self
 
     def __len__(self) -> int:
@@ -491,6 +582,8 @@ class Task:
                     round_trips=0,
                     skipped=[("local broker", "no zc broker is running on this machine")],
                 )
+                self._plan_placement = self.placement
+                self._plan_nodes_sig = None
                 return self._plan
             self._plan = Plan(
                 steps=[
@@ -505,6 +598,8 @@ class Task:
                 round_trips=-(-len(self.jobs) // _MAX_TASKS) if self.jobs else 0,
                 by_zc=True,
             )
+            self._plan_placement = self.placement
+            self._plan_nodes_sig = None
             return self._plan
 
         from zakuro.mesh import nodes as discover
@@ -521,6 +616,8 @@ class Task:
 
         if not usable:
             self._plan = Plan(steps=[], total_jobs=len(self.jobs), round_trips=0, skipped=skipped)
+            self._plan_placement = self.placement
+            self._plan_nodes_sig = _nodes_signature(nodes)
             return self._plan
 
         # Weighted by what these nodes have actually been seen to do, which
@@ -552,6 +649,8 @@ class Task:
         self._plan = Plan(
             steps=steps, total_jobs=len(self.jobs), round_trips=trips, skipped=skipped
         )
+        self._plan_placement = self.placement
+        self._plan_nodes_sig = _nodes_signature(nodes)
         return self._plan
 
     # -- running ------------------------------------------------------------
@@ -589,7 +688,23 @@ class Task:
         is worth it only for a Task long enough that finding out at the end is
         finding out too late.
         """
-        plan = self._plan or self.plan(nodes)
+        if not self.jobs:
+            self.cost = 0.0
+            self.reconciliation = Reconciliation()
+            self._plan = None
+            self._plan_placement = None
+            self._plan_nodes_sig = None
+            return []
+
+        nodes_sig = _nodes_signature(nodes)
+        plan_stale = (
+            self._plan is None
+            or self._plan.total_jobs != len(self.jobs)
+            or self._plan_placement != self.placement
+            or (nodes is not None and self._plan_nodes_sig != nodes_sig)
+        )
+        plan = self.plan(nodes) if plan_stale else self._plan
+        assert plan is not None
         if not plan.steps:
             why = "; ".join(f"{n}: {w}" for n, w in plan.skipped) or "no nodes reachable"
             raise RuntimeError(f"nothing to run this Task on ({why})")
@@ -648,6 +763,8 @@ class Task:
         link times its node count. They go to different machines, so there is
         nothing to serialise.
         """
+        if not units:
+            return
         if len(units) == 1:
             self._dispatch_logged(*units[0], results)
             return
@@ -670,18 +787,48 @@ class Task:
         import httpx
 
         from zakuro.mesh import proxy_for
-        from zakuro.processors._http_pool import _get_default_ssl_context
+        from zakuro.processors._http_pool import (
+            _get_default_ssl_context,
+            is_client_patched,
+            shared_client,
+            shared_client_with_tls,
+        )
 
+        proxy = proxy_for(host)
+        timeout_obj = httpx.Timeout(self.timeout)
         attempt = 0
         while True:
             attempt_started = time.monotonic()
             try:
-                with httpx.Client(
-                    proxy=proxy_for(host),
-                    timeout=self.timeout,
-                    verify=_get_default_ssl_context(),
-                ) as client:
-                    reply = client.post(url, content=content, headers=headers)
+                if is_client_patched():
+                    with httpx.Client(
+                        proxy=proxy,
+                        timeout=self.timeout,
+                        verify=_get_default_ssl_context(),
+                    ) as client:
+                        reply = client.post(url, content=content, headers=headers)
+                else:
+                    parts = urlsplit(url)
+                    origin = f"{parts.scheme}://{parts.netloc}"
+                    cert_dir = (
+                        (os.environ.get("ZAKURO_CLIENT_CERT_DIR", "").strip() or None)
+                        if parts.scheme.lower() == "https"
+                        else None
+                    )
+                    if cert_dir is not None:
+                        from zakuro.client_tls import require_client_ssl_context
+
+                        client = shared_client_with_tls(
+                            origin,
+                            {},
+                            proxy,
+                            timeout_obj,
+                            verify_key=cert_dir,
+                            ssl_context_factory=require_client_ssl_context,
+                        )
+                    else:
+                        client = shared_client(origin, {}, proxy, timeout_obj)
+                    reply = client.post(url, content=content, headers=headers, timeout=self.timeout)
                 self._batch_local.attempt_elapsed = time.monotonic() - attempt_started
                 return reply
             except _NEVER_SENT:
@@ -697,6 +844,8 @@ class Task:
     ) -> None:
         from zakuro.mesh import api_key
         from zakuro.processors._payload import build_execute_payload
+        from zakuro.security import ensure_secure_for_key
+        from zakuro.wire.keys import wrap_payload
 
         # Pickle each distinct callable once per batch and embed it via
         # PrepickledFunction so workers with ZAKURO_FN_CACHE=1 hit their cache
@@ -711,15 +860,18 @@ class Task:
             if func_bytes is None:
                 func_bytes = cloudpickle.dumps(job.func)
                 fn_cache[fn_id] = func_bytes
-            entries.append((i, per_job, build_execute_payload(func_bytes, job.args, job.kwargs)))
+            raw_payload = build_execute_payload(func_bytes, job.args, job.kwargs)
+            entries.append((i, per_job, wrap_payload(raw_payload)))
 
-        host = step.endpoint.split(":")[0]
+        batch_url = _endpoint_url(step.endpoint, "/execute/batch")
+        host = _endpoint_host(step.endpoint)
         headers = {
             "Content-Type": "application/octet-stream",
             "X-Zakuro-Requirements": json.dumps(self._batch_requirements()),
         }
         key = api_key()
         if key:
+            ensure_secure_for_key(batch_url)
             headers["Authorization"] = f"Bearer {key}"
         if step.node_id == "zc":
             headers["X-Zakuro-Placement"] = "mesh"
@@ -729,9 +881,7 @@ class Task:
         self._batch_local.attempt_elapsed = None
         started = time.monotonic()
         try:
-            reply = self._post_batch(
-                host, f"http://{step.endpoint}/execute/batch", _encode_request(entries), headers
-            )
+            reply = self._post_batch(host, batch_url, _encode_request(entries), headers)
         except Exception as exc:
             if not isinstance(exc, _NEVER_SENT):
                 # Bytes may have been delivered and charged: never retried, and
@@ -853,7 +1003,19 @@ class Task:
             )
             OBSERVED.record(step.node_id, len(indices), elapsed)
 
-        for job_id, ok, body in _decode_results(reply.content):
+        try:
+            decoded_frames = _decode_results(reply.content)
+        except (ValueError, struct.error) as exc:
+            for i in indices:
+                if results[i] is None:
+                    results[i] = JobResult(
+                        index=i,
+                        ok=False,
+                        error=f"malformed result frame from {step.node_name}: {exc}",
+                    )
+            return
+
+        for job_id, ok, body in decoded_frames:
             if not (0 <= job_id < len(self.jobs)):
                 continue  # a frame for a job we did not send
             if ok:
@@ -886,20 +1048,21 @@ class Task:
         call this — it reads the balance off headers the replies already
         carried, which is why it is free.
         """
-        import httpx
-
-        from zakuro.mesh import api_key, proxy_for
+        from zakuro.mesh import api_key
+        from zakuro.processors._http_pool import pooled_get
+        from zakuro.security import ensure_secure_for_key
 
         key = api_key()
         if not key:
             return None
-        host = endpoint.split(":")[0]
+        url = _endpoint_url(endpoint, "/me")
         try:
-            with httpx.Client(proxy=proxy_for(host), timeout=10.0) as client:
-                reply = client.get(
-                    f"http://{endpoint}/me",
-                    headers={"Authorization": f"Bearer {key}"},
-                )
+            ensure_secure_for_key(url)
+            reply = pooled_get(
+                url,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=10.0,
+            )
             if reply.status_code != 200:
                 return None
             return _as_float(reply.json().get("balance"))

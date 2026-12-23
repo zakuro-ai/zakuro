@@ -164,22 +164,56 @@ def _attach_request_context(
 
 
 # Keys whose values are produced by the log infrastructure itself and are
-# known-safe — redacting them would corrupt the schema (the loose IPv6 regex
-# happily matches "01:02:03" timestamps).
+# known-safe. User-supplied log messages live under `"event"` and MUST be
+# redacted so emails, IPs, home paths, API keys, and Bearer tokens never leak
+# through either structlog or stdlib logging.
 _INFRASTRUCTURE_KEYS = frozenset(
-    {"time", "timestamp", "level", "component", "event", "logger", "logger_name"}
+    {"time", "timestamp", "level", "component", "logger", "logger_name"}
 )
+_MAX_REDACT_DEPTH = 32
+
+
+def _redact_value(
+    value: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
+    """Recursively redact PII in strings and nested dict/list/tuple containers.
+
+    Returns new containers rather than mutating caller-owned objects in place,
+    and bounds recursion depth and cyclic references so pathological payloads
+    cannot crash logging or leak unredacted strings.
+    """
+    if isinstance(value, str):
+        return _redact_pii_in_string(value)
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    if _depth >= _MAX_REDACT_DEPTH:
+        return "<redacted>"
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return "<cycle>"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, dict):
+            return {k: _redact_value(v, _depth=_depth + 1, _seen=seen) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_redact_value(v, _depth=_depth + 1, _seen=seen) for v in value]
+        return tuple(_redact_value(v, _depth=_depth + 1, _seen=seen) for v in value)
+    finally:
+        seen.discard(obj_id)
 
 
 def _redact_pii_processor(
     _logger: Any, _method_name: str, event_dict: dict[str, Any]
 ) -> dict[str, Any]:
-    """Walk every string-valued user field and redact emails / IPs / home paths."""
+    """Walk every user field (including ``event``) and redact PII / credentials."""
     for key, value in list(event_dict.items()):
         if key in _INFRASTRUCTURE_KEYS:
             continue
-        if isinstance(value, str):
-            event_dict[key] = _redact_pii_in_string(value)
+        event_dict[key] = _redact_value(value)
     return event_dict
 
 

@@ -266,9 +266,8 @@ def dashboard_balance(timeout: float = 20.0) -> float | None:
     refuses — reconciliation then reports itself unavailable, which is the
     only honest answer when the authority cannot be reached.
     """
-    import httpx
-
     from zakuro.mesh import account_id, api_key, api_url
+    from zakuro.processors._http_pool import pooled_get
 
     base, key, uid = api_url(), api_key(), account_id()
     if not (base and key and uid):
@@ -279,7 +278,7 @@ def dashboard_balance(timeout: float = 20.0) -> float | None:
         # Best-effort: a cleartext URL means the key is withheld (not sent) and
         # reconciliation reports itself unavailable.
         ensure_secure_for_key(base)
-        reply = httpx.get(
+        reply = pooled_get(
             f"{base}/api/broker/balance/{uid}",
             headers={"X-Broker-Api-Key": key},
             timeout=timeout,
