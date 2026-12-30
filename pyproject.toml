@@ -79,6 +79,8 @@ dev = [
     "pre-commit>=3.0",
     "ruff>=0.1.0",
     "mypy>=1.0",
+    # Dataset.to_pandas() imports it only when called; the tests and mypy need it.
+    "pandas>=2.0",
     # Type stubs for otherwise-untyped runtime deps so mypy checks call sites
     # against real signatures instead of silencing the modules (#167).
     "types-PyYAML",
@@ -138,6 +140,7 @@ disallow_untyped_defs = true
 [[tool.mypy.overrides]]
 module = [
     "cloudpickle",
+    "pandas",
     "bsdiff4",
     "torch",
     "torch.*",
@@ -161,4 +164,6 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "ruff>=0.1.0",
     "mypy>=1.0",
+    # Dataset.to_pandas() imports it only when called; the tests and mypy need it.
+    "pandas>=2.0",
 ]
