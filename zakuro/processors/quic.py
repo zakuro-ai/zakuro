@@ -19,7 +19,6 @@ import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from zakuro.auth.frame import STAT_UNAUTHORIZED
 from zakuro.errors import load_reply, mark_remote
 from zakuro.processors._gpu_guard import refuse_if_too_few_gpus
 from zakuro.processors._payload import build_execute_payload
@@ -38,6 +37,9 @@ OP_HEALTH = 3
 STAT_OK = 0
 STAT_USER_ERROR = 1
 STAT_PROTOCOL_ERROR = 2
+# Same value as zakuro.auth.frame.STAT_UNAUTHORIZED, not imported from there: zakuro.auth loads FastAPI,
+# and processor discovery imports this module on the first remote call, whatever the transport.
+STAT_UNAUTHORIZED = 3
 
 ALPN = ["zk-worker"]
 DEFAULT_PORT = 4433

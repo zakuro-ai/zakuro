@@ -35,11 +35,14 @@ _STATUS_FALLBACK = {
 }
 
 #: Statuses the broker uses to say something a caller can act on.
-_BROKER_ERROR_STATUSES = frozenset({400, *_STATUS_FALLBACK})
+_BROKER_ERROR_STATUSES = frozenset({400, 415, *_STATUS_FALLBACK})
 
 _HINTS = {
     "BUDGET_REQUIRED": (
         'pass a budget in yen: zk.Compute(uri=..., processor_options={"budget": 10})'
+    ),
+    "UNTRUSTED_CLOUDPICKLE_FORBIDDEN": (
+        "a plain Python function runs only on machines signed in to your own account"
     ),
 }
 

@@ -605,20 +605,72 @@ class Dataset:
         disk_path = self._ensure_cached(file)
         return _rows_from_file(file["path"], disk_path, limit=limit)
 
-    def to_pandas(self, path: str | None = None) -> Any:
-        """The rows as a ``pandas.DataFrame``.
+    def to_pandas(self, path: str | None = None, **read_csv_options: Any) -> Any:
+        """The rows as a ``pandas.DataFrame``, with a type for each column.
+
+        pandas parses ``.csv``, ``.tsv`` and ``.tab`` files itself, so a column
+        of numbers is numeric, not text as in :meth:`load`. Only an empty cell
+        is a missing value: text such as ``NA`` or ``None`` stays text.
+
+        ``read_csv_options`` go to ``pandas.read_csv``. An identifier with
+        leading zeros needs one, because ``007`` reads as the number 7:
+        ``to_pandas(dtype={"zip": str})``. ``dtype=str`` keeps every column as
+        text.
 
         pandas is not a dependency of the SDK -- the core install is five
         light packages and this module deliberately does not add a sixth -- so
         this asks for it only when called.
         """
         try:
-            import pandas  # type: ignore[import-untyped]
+            import pandas
         except ImportError as exc:
             raise ImportError(
                 "to_pandas() needs pandas, which zakuro-ai does not install. pip install pandas"
             ) from exc
-        return pandas.DataFrame(self.load(path=path))
+        file = self._pick(path)
+        rel_path = file["path"]
+        suffix = Path(rel_path).suffix.lower()
+        if suffix not in _DELIMITERS:
+            if read_csv_options:
+                raise TypeError(
+                    f"{rel_path} is not a CSV or TSV file; to_pandas() takes no "
+                    f"{', '.join(sorted(read_csv_options))} for it."
+                )
+            return pandas.DataFrame(self.load(path=path))
+
+        options: dict[str, Any] = {
+            "sep": _DELIMITERS[suffix],
+            "encoding": "utf-8",
+            "keep_default_na": False,
+            "na_values": [""],
+            # One type per column: the default guesses for each chunk.
+            "low_memory": False,
+            **read_csv_options,
+        }
+        source: Any
+        if "_fetch" in self.__dict__ or type(self)._fetch is not _UNPATCHED_FETCH:
+            payload = self._fetch(file)
+            first = _rows_from_bytes(rel_path, payload)[:1]
+            source = io.BytesIO(payload)
+        else:
+            source = self._ensure_cached(file)
+            first = _rows_from_file(rel_path, source, limit=1)
+        if first and None in first[0] and not read_csv_options:
+            # The rows have more cells than the header. pandas would use the
+            # first cells as the index; load() keeps the columns in place.
+            return pandas.DataFrame(self.load(path=path))
+        try:
+            return pandas.read_csv(source, **options)
+        except pandas.errors.EmptyDataError:
+            return pandas.DataFrame()
+        except UnicodeDecodeError as exc:
+            raise DatasetFormatError(
+                f"{rel_path} is not UTF-8 text; no reader for it here."
+            ) from exc
+        except pandas.errors.ParserError:
+            if read_csv_options:
+                raise
+            return pandas.DataFrame(self.load(path=path))
 
     def __repr__(self) -> str:
         return f"Dataset({self._reference!r})"

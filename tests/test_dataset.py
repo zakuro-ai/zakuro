@@ -409,6 +409,63 @@ class TestPandas:
         with pytest.raises(ImportError, match="pip install"):
             d.to_pandas()
 
+    @staticmethod
+    def _frame(monkeypatch, tmp_path, body, path="data.csv", **options):
+        files = [{"path": path, "sha256": _sha(body), "size_bytes": len(body)}]
+        fake_get, _ = _routes(files=files, body=body)
+        monkeypatch.setattr(httpx, "get", fake_get)
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path)
+        return d.to_pandas(**options)
+
+    @pytest.mark.parametrize(("path", "sep"), [("d.csv", ","), ("d.tsv", "\t"), ("d.tab", "\t")])
+    def test_number_columns_are_numbers(self, monkeypatch, tmp_path, path, sep):
+        body = "n,x,word\n1,0.5,one\n2,1.5,two\n".replace(",", sep).encode()
+        frame = self._frame(monkeypatch, tmp_path, body, path)
+        assert frame["n"].sum() == 3
+        assert frame["x"].mean() == 1.0
+        assert list(frame["word"]) == ["one", "two"]
+
+    def test_only_an_empty_cell_is_missing(self, monkeypatch, tmp_path):
+        body = b"country,score\nNA,1\nNone,\nnull,3\n"
+        frame = self._frame(monkeypatch, tmp_path, body)
+        assert list(frame["country"]) == ["NA", "None", "null"]
+        assert list(frame["score"].isna()) == [False, True, False]
+
+    def test_dtype_keeps_leading_zeros(self, monkeypatch, tmp_path):
+        frame = self._frame(monkeypatch, tmp_path, b"zip,n\n007,1\n", dtype={"zip": str})
+        assert frame["zip"][0] == "007"
+        assert frame["n"][0] == 1
+
+    @pytest.mark.parametrize("body", [b"a,b\n1,2\n3,4,5\n", b"a,b\n1,2,9\n3,4,5\n"])
+    def test_rows_longer_than_the_header_keep_their_columns(self, monkeypatch, tmp_path, body):
+        frame = self._frame(monkeypatch, tmp_path, body)
+        assert list(frame["a"]) == ["1", "3"]
+        assert list(frame["b"]) == ["2", "4"]
+
+    def test_an_empty_file_is_an_empty_frame(self, monkeypatch, tmp_path):
+        assert self._frame(monkeypatch, tmp_path, b"").empty
+
+    def test_a_file_that_is_not_utf8_is_a_format_error(self, monkeypatch, tmp_path):
+        with pytest.raises(DatasetFormatError, match="UTF-8"):
+            self._frame(monkeypatch, tmp_path, b"a\n\xff\xfe\n")
+
+    def test_jsonl_keeps_its_own_types(self, monkeypatch, tmp_path):
+        body = b'{"n": 1, "ok": true}\n{"n": 2, "ok": false}\n'
+        frame = self._frame(monkeypatch, tmp_path, body, "d.jsonl")
+        assert frame["n"].sum() == 3
+        assert list(frame["ok"]) == [True, False]
+
+    def test_csv_options_on_jsonl_are_refused(self, monkeypatch, tmp_path):
+        with pytest.raises(TypeError, match="dtype"):
+            self._frame(monkeypatch, tmp_path, b'{"n": 1}\n', "d.jsonl", dtype=str)
+
+    def test_a_replaced_fetch_is_used(self, monkeypatch, tmp_path):
+        fake_get, _ = _routes()
+        monkeypatch.setattr(httpx, "get", fake_get)
+        d = zk.dataset("zc://alice/d", api_url="http://x", cache_dir=tmp_path)
+        monkeypatch.setattr(d, "_fetch", lambda file: b"n\n4\n", raising=False)
+        assert d.to_pandas()["n"].sum() == 4
+
 
 class TestExports:
     def test_dataset_is_on_the_top_level_namespace(self):

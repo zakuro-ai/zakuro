@@ -75,23 +75,29 @@ print(square.to(worker.compute(verify=False))(7))        # → 49, executed on t
 worker.stop()
 ```
 
-To run across machines, install `zc`, the Zakuro broker and CLI, from crates.io (the crate is `zc2`; it installs the `zc` command). It needs a Rust toolchain ([rustup.rs](https://rustup.rs)) and a C compiler/linker (`build-essential` on Debian/Ubuntu, Xcode Command Line Tools on macOS):
+A spawned worker can import the modules in your script's folder. If you start `zakuro-worker` yourself, set `PYTHONPATH` to your code's folder.
+
+To run across your own machines, install `zc`, the Zakuro broker and CLI, on each one. There are prebuilt binaries for Linux (x86-64 and arm64, glibc) and Apple-silicon Macs:
 
 ```bash
-cargo install zc2 --locked
-zc login                               # sign in in the browser
+curl -fsSL https://get.zakuro-ai.com/zc | bash
+zc login                               # sign in in the browser, with the same account everywhere
 sudo -E "$(command -v zc)" connect     # join the mesh
 ```
 
-Run `zc login` as yourself, not with `sudo`: it also gives this machine its own mesh identity. Joining the mesh brings up a WireGuard tunnel, so it needs `wireguard-tools` (apt or Homebrew) and root. `-E` keeps your sign-in, and the full path is there because `sudo` does not look in `~/.cargo/bin`.
+On each machine that will run your functions, also start a worker with `zc share`. It needs Docker or Incus (`zc doctor` says what is missing). It offers the machine to the mesh, and `zc unshare` stops it.
 
-Then address a machine on the mesh by its node, not its IP. `zk.nodes()` lists them, and the address survives the machine moving:
+Run `zc login` as yourself, not with `sudo`: it also gives this machine its own mesh identity. Joining the mesh brings up a WireGuard tunnel, so it needs `wireguard-tools` (apt or Homebrew) and root. `-E` keeps your sign-in, and the full path is there because `sudo` may not look where `zc` was installed.
+
+Then address a machine on the mesh by its node, not its IP. `zc ls` shows each node's `zc://` address (in Python, `.uri` on each entry of `zk.nodes()`), and the address survives the machine moving:
 
 ```python
 square.to(zk.Compute(uri="zc://node-dd715b7f0a1c2e34", verify=False))(7)
 ```
 
-A node with no free worker of its own forwards the call to another machine, which is paid, so give it a budget in yen: `square.to(zk.Compute(uri="zc://node-dd715b7f0a1c2e34", verify=False, processor_options={"budget": 10}))(7)`. Without one the broker answers `BUDGET_REQUIRED`.
+**A plain Python function runs only on machines signed in to your own account.** A machine of another account, including one in a shared squad, refuses it with `UNTRUSTED_CLOUDPICKLE_FORBIDDEN`, because running it would execute your pickled code there.
+
+A node with no free worker of its own forwards the call to another machine, which is paid, so give it a budget in yen: `square.to(zk.Compute(uri="zc://node-dd715b7f0a1c2e34", verify=False, processor_options={"budget": 10}))(7)`. Without one the broker answers `BUDGET_REQUIRED`. A budget does not lift the rule above.
 
 Everything else is in the **[documentation](https://docs.zakuro-ai.com)**: [install options](https://docs.zakuro-ai.com/install/zakuro), [concepts](https://docs.zakuro-ai.com/zakuro/concepts), [choosing a transport](https://docs.zakuro-ai.com/guides/choosing-a-transport), [the zc broker](https://docs.zakuro-ai.com/zc/broker) and the [Python API reference](https://docs.zakuro-ai.com/reference/python-sdk). For ML training on top of Zakuro, see [Sakura](https://github.com/zakuro-ai/sakura).
 
