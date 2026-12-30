@@ -14,7 +14,7 @@ Example:
     >>> result = remote_fn()  # Runs on Zakuro cluster
 """
 
-__version__ = "0.2.33"
+__version__ = "0.2.34"
 __build__ = "2026-10-04T00:00:00+0000"
 
 import importlib as _importlib
@@ -82,3 +82,13 @@ except ImportError:
     pass
 else:
     __all__.insert(0, "AdaptiveCompute")
+
+
+def __getattr__(name: str) -> _Any:
+    if name == "AdaptiveCompute":
+        raise AttributeError(
+            "zk.AdaptiveCompute is not part of the public zakuro package. To resend a "
+            "call when a worker dies, catch the error and send it to another worker "
+            "(see demo.py in https://github.com/zakuro-ai/zakuro)."
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

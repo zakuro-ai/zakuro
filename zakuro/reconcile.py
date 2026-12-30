@@ -171,16 +171,22 @@ class Reconciliation:
 
         Positive: the account lost more than the brokers admit to taking.
         Negative: the brokers claim to have taken more than actually left.
-        `None`: the Task spanned brokers and no authoritative reading was
-        taken, so there is no comparable pair — say so rather than subtract
-        two different ledgers' opinions.
+        `None`: the Task spanned brokers or had an ambiguous batch failure
+        without an authoritative reading, so there is no comparable pair —
+        say so rather than subtract two different ledgers' opinions or mask an
+        unreconciled charge.
         """
+        if self.needs_reconciliation:
+            return None
         observed = self.observed
         return None if observed is None else observed - self.charged
 
     @property
     def agrees(self) -> bool | None:
-        """`None` when nothing comparable was reported, so nothing can be said."""
+        """`None` when nothing comparable was reported or an ambiguous batch
+        remains unreconciled, so nothing can be said."""
+        if self.needs_reconciliation:
+            return None
         drift = self.drift
         return None if drift is None else abs(drift) <= _EPSILON
 
@@ -190,6 +196,14 @@ class Reconciliation:
             f"charged ¥{self.charged:.6f}"
         )
         suffix = f"; {len(self.receipts)} receipt(s)" if self.receipts else ""
+        if self.needs_reconciliation:
+            batches = ", ".join(self.ambiguous_batches)
+            return (
+                f"{head}; {len(self.ambiguous_batches)} ambiguous batch(es) ({batches}) "
+                f"may have been charged — run(reconcile=True) before retrying{suffix}"
+            )
+        if self.ambiguous_batches:
+            suffix = f"{suffix}; {len(self.ambiguous_batches)} ambiguous batch(es)"
         drift, observed = self.drift, self.observed
         if drift is None or observed is None:
             spread = self.balance_spread
@@ -295,6 +309,8 @@ def settled_balance(
     expected: float,
     deadline: float = 60.0,
     poll: float = 6.0,
+    *,
+    ambiguous: bool = False,
 ) -> float | None:
     """The dashboard balance once it has caught up with `expected`, or the
     last reading at `deadline`.
@@ -311,6 +327,13 @@ def settled_balance(
     balance has moved by what the brokers said they took, and otherwise waits
     out the deadline and reports what it actually saw.
 
+    When ``ambiguous=True`` (ZAK-0014: at least one batch failed after bytes
+    may have reached the broker), ``expected`` is only a lower bound because an
+    unacknowledged debit may still be flushing to the dashboard. In that mode,
+    polling returns early only once movement *exceeds* ``expected`` by more
+    than ``_EPSILON`` (exposing the hidden charge immediately) and otherwise
+    waits out ``deadline`` before reporting that no extra debit arrived.
+
     That makes a correct Task confirm quickly and an under-debited one pay the
     full deadline, which is the right way round.
 
@@ -323,8 +346,13 @@ def settled_balance(
     started = _time.monotonic()
     last = dashboard_balance()
     while True:
-        if last is not None and (before - last) >= expected - _EPSILON:
-            return last
+        if last is not None:
+            moved = before - last
+            if ambiguous:
+                if moved > expected + _EPSILON:
+                    return last
+            elif moved >= expected - _EPSILON:
+                return last
         if _time.monotonic() - started >= deadline:
             return last
         _time.sleep(poll)

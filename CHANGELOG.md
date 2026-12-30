@@ -59,6 +59,18 @@ flag-day change: no backward-compatible aliases. Upgrade together with `zc`.
   non-mesh hub; it now raises `InsecureTransportError` first, like
   `transcribe()` and `predict()` (ZAKURO-0017).
 
+## [0.2.34] - 2026-12-30
+
+### Fixed
+- A worker started by `Worker.spawn()` can import modules from the caller's script folder.
+- A broker's HTTP 415 refusal raises `BrokerError` with the broker's message and code.
+- `zk.AdaptiveCompute` now says that it is not part of the public package.
+- `Task` reconciliation no longer reports agreement while a batch may still be charged.
+- The README steps to run on another machine use the `zc` install script.
+
+### Changed
+- `Dataset.to_pandas()` gives CSV and TSV columns a type. Before, every column was text.
+
 ## [0.2.24] - 2026-09-07
 
 ### Added

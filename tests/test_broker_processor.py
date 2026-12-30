@@ -252,6 +252,23 @@ class TestExecute:
         assert 'processor_options={"budget": 10}' in str(exc.value)
         assert isinstance(exc.value, RuntimeError)
 
+    def test_refused_cloudpickle_says_to_use_your_own_machine(self) -> None:
+        """A 415 from another account's machine keeps the broker's text and says what to do."""
+        body = {
+            "error": "raw cloudpickle/pickle payloads are forbidden",
+            "code": "UNTRUSTED_CLOUDPICKLE_FORBIDDEN",
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(415, json=body)
+
+        proc = _wire(_make_processor(memory="1Gi"), handler)
+        with pytest.raises(BrokerError, match="signed in to your own account") as exc:
+            proc.execute(cloudpickle.dumps(lambda: 1), (), {})
+        assert exc.value.status == 415
+        assert exc.value.code == body["code"]
+        assert body["error"] in str(exc.value)
+
     def test_503_with_json_error_is_not_masked(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(503, json={"error": "cannot validate API key: hub unavailable"})

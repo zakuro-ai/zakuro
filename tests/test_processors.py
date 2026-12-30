@@ -1,6 +1,8 @@
 """Tests for processor system."""
 
 import json
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -110,6 +112,29 @@ class TestProcessorRegistry:
         compute = Compute(host="localhost")
         with pytest.raises(ValueError, match="Unsupported processor scheme"):
             registry.get("unknown://host:1234", compute)
+
+
+class TestDiscoveryImports:
+    """What the first remote call loads in the client."""
+
+    def test_discovery_does_not_import_the_worker_web_stack(self) -> None:
+        """FastAPI is ~70 % of the first call's time, and only a worker serves with it."""
+        pytest.importorskip("aioquic")
+        code = (
+            "import sys\n"
+            "from zakuro.processors.registry import ProcessorRegistry\n"
+            "assert 'quic' in ProcessorRegistry().available()\n"
+            "loaded = {'fastapi', 'starlette', 'zakuro.auth'} & set(sys.modules)\n"
+            "assert not loaded, loaded\n"
+        )
+        subprocess.run([sys.executable, "-c", code], check=True)
+
+    def test_quic_client_and_worker_agree_on_the_unauthorized_status(self) -> None:
+        pytest.importorskip("aioquic")
+        frame = pytest.importorskip("zakuro.auth.frame")
+        from zakuro.processors import quic
+
+        assert quic.STAT_UNAUTHORIZED == frame.STAT_UNAUTHORIZED
 
 
 class TestHttpProcessor:

@@ -390,7 +390,21 @@ _NEVER_SENT = _never_sent()
 
 
 class Task:
-    """One or more jobs, planned together and dispatched together."""
+    """One or more jobs, planned together and dispatched together.
+
+    Retry policy and execution semantics (ZAK-0014):
+        Each node batch runs **at most once** per :meth:`run`. A batch is
+        retried (up to ``connect_retries`` times with full-jitter exponential
+        backoff ``uniform(0, retry_backoff * 2**attempt)``) **only** when no
+        request bytes could have reached the broker (``ConnectError``,
+        ``ConnectTimeout``, ``PoolTimeout``). Post-connect transport failures
+        (e.g. ``ReadTimeout``, ``WriteTimeout``, ``WriteError``, ``ReadError``,
+        ``RemoteProtocolError``) and all non-200 HTTP statuses are never
+        retried; they are recorded in
+        :attr:`reconciliation.ambiguous_batches` so callers can reconcile
+        against the dashboard (``run(reconcile=True)``) before any manual
+        retry.
+    """
 
     #: Nodes dispatched to at once. The requests go to DIFFERENT machines, so
     #: this is not load on any one of them — it is the difference between six
@@ -734,8 +748,14 @@ class Task:
 
         if before is not None:
             # Wait for the dashboard to stop moving rather than a fixed sleep:
-            # too short is wrong, too long is unusable.
-            after = settled_balance(before, self.cost)
+            # too short is wrong, too long is unusable. When an ambiguous
+            # failure occurred, wait for any unacknowledged charge to flush
+            # rather than returning immediately at `expected`.
+            after = (
+                settled_balance(before, self.cost, ambiguous=True)
+                if self.reconciliation.ambiguous_batches
+                else settled_balance(before, self.cost)
+            )
             if after is not None:
                 self.reconciliation.authoritative = (before, after)
 
@@ -878,10 +898,11 @@ class Task:
         if self._request_receipt:
             headers[WANT_RECEIPT_HEADER] = "1"
 
+        body = _encode_request(entries)
         self._batch_local.attempt_elapsed = None
         started = time.monotonic()
         try:
-            reply = self._post_batch(host, batch_url, _encode_request(entries), headers)
+            reply = self._post_batch(host, batch_url, body, headers)
         except Exception as exc:
             if not isinstance(exc, _NEVER_SENT):
                 # Bytes may have been delivered and charged: never retried, and

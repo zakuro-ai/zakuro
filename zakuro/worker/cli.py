@@ -12,6 +12,20 @@ import os
 import sys
 from typing import TypedDict
 
+# Set by ``Worker.spawn``: folders the spawning process imports its own code from.
+IMPORT_PATH_ENV = "ZAKURO_SPAWN_IMPORT_PATH"
+
+
+def _add_spawn_import_path() -> None:
+    """Make the spawner's modules importable.
+
+    Appended, not prepended as ``PYTHONPATH`` would be: a ``logging.py`` beside
+    the user's script must not replace a module the worker itself needs.
+    """
+    for entry in os.environ.get("ZAKURO_SPAWN_IMPORT_PATH", "").split(os.pathsep):
+        if entry and entry not in sys.path:
+            sys.path.append(entry)
+
 
 class SSLKwargs(TypedDict, total=False):
     """uvicorn TLS keyword arguments, typed to match ``uvicorn.run``.
@@ -86,6 +100,7 @@ def access_log_enabled() -> bool:
 
 def main() -> None:
     args = _build_parser().parse_args()
+    _add_spawn_import_path()
 
     if args.worker_name:
         os.environ["ZAKURO_WORKER_NAME"] = args.worker_name

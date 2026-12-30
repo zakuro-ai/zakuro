@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from zakuro._net import format_url
+from zakuro.worker.cli import IMPORT_PATH_ENV
 
 if TYPE_CHECKING:
     from zakuro.compute import Compute
@@ -42,13 +45,25 @@ def _locate_zakuro_worker() -> str | None:
 
     Falls back to ``shutil.which`` for users who run outside a venv.
     """
-    import os as _os
-    import sys as _sys
-
-    sibling = Path(_sys.executable).parent / "zakuro-worker"
-    if sibling.is_file() and _os.access(sibling, _os.X_OK):
+    sibling = Path(sys.executable).parent / "zakuro-worker"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
     return shutil.which("zakuro-worker")
+
+
+def _worker_env() -> dict[str, str]:
+    """The caller's environment, plus the folder the caller imports its own code from.
+
+    A function defined in a module next to your script is sent by reference, so
+    the worker has to import that module too. ``sys.path[0]`` is the script's
+    folder, or ``""`` (the current directory) in a REPL, notebook, ``-c`` or
+    ``-m`` run. ``python -I`` / ``-P`` ask for neither, so none is passed on.
+    """
+    env = dict(os.environ)
+    env.pop(IMPORT_PATH_ENV, None)
+    if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)) and sys.path:
+        env[IMPORT_PATH_ENV] = os.path.abspath(sys.path[0])
+    return env
 
 
 class Worker:
@@ -91,6 +106,9 @@ class Worker:
     ) -> Worker:
         """Launch the ``zakuro-worker`` CLI and wait for it to become healthy.
 
+        The worker can import modules from the caller's script folder (the
+        current directory in a REPL or notebook).
+
         Args:
             name: Optional ``--worker-name`` value (sets ``ZAKURO_WORKER_NAME``).
             host: Bind address. Defaults to loopback.
@@ -124,6 +142,7 @@ class Worker:
 
         proc = subprocess.Popen(
             args,
+            env=_worker_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
